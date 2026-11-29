@@ -7617,9 +7617,29 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
                                       {"text": "🏠 Menu",       "callback_data": "main_menu"}]]})
             return False
 
+        # ── Static website (no bot entry point, but an index.html) ───
+        _gh_site = False
+        if not main_file_name and not find_main_file(deploy_folder) and not _find_node_main(deploy_folder):
+            _sroot = site_find_root(deploy_folder)
+            if _sroot is not None:
+                try:
+                    _n = site_from_repo(deploy_folder, _sroot, update_logs)
+                except Exception as _se:
+                    update_logs(f"❌ Could not prepare the website: {_se}")
+                    return False
+                update_logs(f"🌐 Static website detected ({_n} files, from "
+                            f"{_sroot.relative_to(deploy_folder) if _sroot != deploy_folder else 'repo root'})")
+                env_vars_dict = dict(env_vars_dict or {})
+                env_vars_dict['SITE_MODE'] = '1'
+                main_file_name = 'site_server.py'
+                _gh_site = True
+
         # ── Install all requirement sources ──────────────────────────
-        update_logs("📦 Installing all dependencies (VPS mode)...")
-        _installed_from_manifests = install_from_repo_requirements(deploy_folder, update_logs)
+        if _gh_site:
+            _installed_from_manifests = []
+        else:
+            update_logs("📦 Installing all dependencies (VPS mode)...")
+            _installed_from_manifests = install_from_repo_requirements(deploy_folder, update_logs)
 
         # ── Detect main file ─────────────────────────────────────────
         if main_file_name:
@@ -7964,6 +7984,22 @@ def deploy_with_logs_enhanced(chat_id, user_id, temp_file, requirements_text, en
         shutil.copy2(saved_path, dest_script)
         update_logs(f"📄 File saved: {saved_filename} ({format_file_size(file_size)})")
 
+        _is_site = str(saved_filename).lower().endswith('.zip')
+        if _is_site:                                         # static website: the zip becomes ./site + a tiny server
+            _s_ok, _s_msg = _site_deploy_hook(saved_path, deploy_folder, update_logs)
+            try:
+                dest_script.unlink()
+            except Exception:
+                pass
+            if not _s_ok:
+                update_logs(f"❌ Website not deployed: {_s_msg}")
+                shutil.rmtree(deploy_folder, ignore_errors=True)
+                send_message(chat_id, f"❌ *Website not deployed*\n\n{escape_md_v1(_s_msg)}",
+                             {"inline_keyboard": [[{"text": "🏠 Menu", "callback_data": "main_menu"}]]})
+                return False
+            dest_script = deploy_folder / "site_server.py"
+            saved_filename = "site_server.py"
+
         _ext = dest_script.suffix.lower()
         _is_node = _ext in ('.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx')
         
@@ -7974,6 +8010,9 @@ def deploy_with_logs_enhanced(chat_id, user_id, temp_file, requirements_text, en
                 env_vars_dict = env_vars
             elif isinstance(env_vars, str):
                 env_vars_dict, _ = parse_env_input(env_vars)
+        if _is_site:
+            env_vars_dict = dict(env_vars_dict or {})
+            env_vars_dict['SITE_MODE'] = '1'
         
         # Read code content for analysis
         with open(dest_script, 'r', encoding='utf-8') as f:
@@ -13873,7 +13912,7 @@ def handle_message(message):
         
         # Python / JavaScript / TypeScript bot file for deployment
         if user_step.get('step') == 'awaiting_file':
-            ALLOWED_BOT_EXTS = {'.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx'}
+            ALLOWED_BOT_EXTS = {'.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.zip'}
             ext = os.path.splitext(file_name)[1].lower()
 
             if ext not in ALLOWED_BOT_EXTS:
@@ -13882,8 +13921,9 @@ def handle_message(message):
                     "Supported:\n"
                     "• `.py` — Python bots (Telegram, Discord, WhatsApp…)\n"
                     "• `.js` / `.mjs` — Node.js bots\n"
-                    "• `.ts` / `.tsx` / `.jsx` — TypeScript / JSX bots\n\n"
-                    "For Node.js projects with multiple files, zip them and send the `.zip`.")
+                    "• `.ts` / `.tsx` / `.jsx` — TypeScript / JSX bots\n"
+                    "• `.zip` — a *website* (HTML/CSS/JS with `index.html`)\n\n"
+                    "Multi-file bots: deploy them from GitHub.")
                 return
 
             scan_msg = send_message(chat_id, "🔒 *Running 6-layer security scan…*", None)
@@ -13902,6 +13942,36 @@ def handle_message(message):
                     file_bytes_content = resp.read()
             except Exception as dl_err:
                 send_message(chat_id, f"❌ Download error: {dl_err}")
+                return
+
+            if ext == '.zip':
+                # Static website: nothing here is executed (only our generated server runs), so no code scan —
+                # the zip is validated and unpacked safely instead.
+                _zt = BASE_DIR / f"temp_{user_id}_{sanitize_upload_filename(file_name)}"
+                try:
+                    _zt.write_bytes(file_bytes_content)
+                except Exception as save_err:
+                    send_message(chat_id, f"❌ Could not save file: {save_err}")
+                    return
+                _zok, _zmsg, _ = site_inspect(_zt)
+                if not _zok:
+                    try: _zt.unlink()
+                    except Exception: pass
+                    _t = f"❌ *Not a deployable website*\n\n{escape_md_v1(_zmsg)}"
+                    if scan_msg_id: edit_message(chat_id, scan_msg_id, _t, None)
+                    else: send_message(chat_id, _t)
+                    return
+                set_user_step(user_id, 'awaiting_env', waiting_for_env=1, waiting_for_reqs=0,
+                              temp_file=str(_zt), requirements=None,
+                              plan=user_step.get('plan'), duration=user_step.get('duration'),
+                              cost_coins=user_step.get('cost_coins'), cost_stars=user_step.get('cost_stars'),
+                              payment_method=user_step.get('payment_method'), env_vars={})
+                _t = (f"*🌐 Website accepted*\n\n📁 `{escape_md_v1(file_name)}` ({format_file_size(len(file_bytes_content))})\n"
+                      f"📋 Plan: `{(user_step.get('plan') or 'free').upper()}`\n\n"
+                      "Static hosting: HTML, CSS, JS, images. No PHP / server code. "
+                      "No environment variables are needed — tap *DEPLOY NOW*.")
+                if scan_msg_id: edit_message(chat_id, scan_msg_id, _t, get_env_keyboard(0))
+                else: send_message(chat_id, _t, get_env_keyboard(0))
                 return
 
             # ── Security scan ─────────────────────────────────────────
@@ -15979,7 +16049,7 @@ def fp_tools_menu(chat_id, message_id, uid, dep_id):
                  f"⏰ Scheduled restart: `{sched}`\n🩺 Health check: `{'on' if st['health_url'] else 'off'}`\n"
                  f"🔗 Auto-deploy: `{'on' if st['auto'] else 'off'}`\n"
                  f"🕘 Rollback points: `{len(snapshot_list(dep_id))}`",
-                 _fp_kb([_fp_btn("🔎 Search logs", f"fp_logs_{dep_id}"), _fp_btn("📈 Usage", f"fp_usage_{dep_id}")],
+                 _fp_kb(*[[_fp_btn("🔎 Search logs", f"fp_logs_{dep_id}"), _fp_btn("📈 Usage", f"fp_usage_{dep_id}")],
                         [_fp_btn("⏰ Schedule", f"fp_sched_{dep_id}"), _fp_btn("🩺 Health check", f"fp_health_{dep_id}")],
                         [_fp_btn("🔗 Auto-deploy", f"fp_hook_{dep_id}"), _fp_btn("🤝 Share", f"fp_share_{dep_id}")],
                         [_fp_btn("🕘 Versions / rollback", f"fp_ver_{dep_id}"), _fp_btn("♻️ Restore zip", f"fp_restore_{dep_id}")],
@@ -15988,8 +16058,9 @@ def fp_tools_menu(chat_id, message_id, uid, dep_id):
                          _fp_btn(f"🛡 Safe deploy: {'OFF' if _p2_safe_off(dep_id) else 'ON'}", f"p2_safe_{dep_id}")],
                         [_fp_btn("🌍 Public URL", f"p2_pub_{dep_id}"),
                          _fp_btn(f"🔁 Auto-renew: {'ON' if p2_autorenew_on(dep_id) else 'OFF'}", f"p2_ren_{dep_id}")],
-                        [_fp_btn("🎁 Transfer bot", f"p2_xfs_{dep_id}")],
-                        [_fp_btn("🔙 Deployment", f"view_deploy_{dep_id}")]))
+                        [_fp_btn("🎁 Transfer bot", f"p2_xfs_{dep_id}")]]
+                        + ([[_fp_btn("🌐 Website", f"p2_site_{dep_id}")]] if site_is(dep_id) else [])
+                        + [[_fp_btn("🔙 Deployment", f"view_deploy_{dep_id}")]]))
 
 
 def fp_sched_menu(chat_id, message_id, dep_id, note=""):
@@ -16438,6 +16509,27 @@ def _fp_document(message, user_step, doc, file_name):
     chat_id, uid = message['chat']['id'], message['from']['id']
     step = user_step.get('step') or ''
     lname = (file_name or '').lower()
+    if step == 'p2_siteupd' and user_step.get('edit_dep'):
+        dep_id = int(user_step['edit_dep'])
+        if not _fp_own(uid, dep_id):
+            set_user_step(uid, None); send_message(chat_id, "❌ Deployment not found"); return True
+        if not lname.endswith('.zip'):
+            send_message(chat_id, "❌ Please send a `.zip` of your site."); return True
+        raw = _download_telegram_file_bytes(doc.get("file_id"))
+        if raw is None:
+            send_message(chat_id, "❌ Could not download the file from Telegram."); return True
+        set_user_step(uid, None)
+        tmpz = Path(tempfile.mkdtemp(prefix="su_")) / "s.zip"
+        try:
+            tmpz.write_bytes(raw)
+            ok, m = site_update_zip(dep_id, tmpz)
+        finally:
+            shutil.rmtree(tmpz.parent, ignore_errors=True)
+        if ok:
+            audit(uid, "site_update", dep_id)
+        send_message(chat_id, ("✅ Site updated — " if ok else "❌ Not updated — ") + escape_md_v1(m),
+                     _fp_kb([_fp_btn("🌐 Website", f"p2_site_{dep_id}")]))
+        return True
     if step == 'fp_restore' and user_step.get('edit_dep'):
         dep_id = int(user_step['edit_dep'])
         d = _fp_own(uid, dep_id)
@@ -17098,7 +17190,8 @@ def public_url_for(dep_id):
 def p2_proxy(h, method, dep_id, rest):
     r = _q("SELECT public FROM dep_settings WHERE deployment_id = ?", (dep_id,), fetch='one')
     d = _fp_dep(dep_id)
-    if not r or not r[0] or not d or d["status"] != 'active' or get_ban_info(d["owner"]):
+    _is_site = bool(d and str((d.get("env") or {}).get("SITE_MODE")) == "1")
+    if not d or not (_is_site or (r and r[0])) or d["status"] != 'active' or get_ban_info(d["owner"]):
         _p2_send(h, 404, "Not found"); return
     port = d["env"].get("PORT") or d["env"].get("BOT_PORT")
     if not str(port).isdigit():
@@ -22065,6 +22158,518 @@ _P2_ROUTES.append(("p2_bv", _p2_r_bv))
 _P2_ADMIN_ROWS.append([_fp_btn("💾 Backup restore check", "p2_bv")])
 
 
+# ---------------------------------------------------------------- PER-USER RATE LIMITING
+RL_ENABLED  = os.environ.get("RATE_LIMIT", "1") != "0"
+RL_WINDOW   = float(os.environ.get("RATE_LIMIT_WINDOW", 10))       # seconds
+RL_MAX      = int(os.environ.get("RATE_LIMIT_MAX", 20))            # updates allowed per window
+RL_COOLDOWN = float(os.environ.get("RATE_LIMIT_COOLDOWN", 20))     # how long a flooder is ignored
+RL_DEDUPE   = float(os.environ.get("RATE_LIMIT_DEDUPE", 0.7))      # identical button tap inside this = accidental double tap
+RL_STRIKES  = int(os.environ.get("RATE_LIMIT_STRIKES", 3))         # cooldowns within 10 min that flag the account
+_AF_KIND["flood"] = "🌊 Message flooding"
+_RL = {}                                                           # uid -> {"hits": [ts], "block": ts, "strikes": [ts], "last": (data, ts), "warned": bool}
+_RL_STATS = {"dropped": 0, "dups": 0, "blocked": {}}
+_RL_LOCK = threading.Lock()
+
+
+def rl_check(uid, kind="msg", data=None, now=None):
+    """Decide whether to process an update. -> (allow, reason) with reason in ('', 'dup', 'flood', 'cooldown')."""
+    if not RL_ENABLED or kv_get("ratelimit", "1") == "0" or is_admin(uid):
+        return True, ""
+    now = now or time.time()
+    with _RL_LOCK:
+        if len(_RL) > 5000:                                          # forget users who've been quiet for a while
+            for k in [k for k, v in _RL.items() if not v["hits"] or now - v["hits"][-1] > 120]:
+                _RL.pop(k, None)
+        s = _RL.setdefault(uid, {"hits": [], "block": 0, "strikes": [], "last": (None, 0), "warned": False})
+        if now < s["block"]:
+            _RL_STATS["dropped"] += 1
+            return False, "cooldown"
+        if kind == "cb" and data is not None and s["last"][0] == data and now - s["last"][1] < RL_DEDUPE:
+            _RL_STATS["dups"] += 1
+            return False, "dup"
+        if kind == "cb":
+            s["last"] = (data, now)
+        s["hits"] = [t for t in s["hits"] if now - t < RL_WINDOW]
+        s["hits"].append(now)
+        if len(s["hits"]) > RL_MAX:
+            s["block"] = now + RL_COOLDOWN
+            s["hits"] = []
+            s["warned"] = False
+            s["strikes"] = [t for t in s["strikes"] if now - t < 600] + [now]
+            _RL_STATS["dropped"] += 1
+            _RL_STATS["blocked"][uid] = _RL_STATS["blocked"].get(uid, 0) + 1
+            return False, "flood"
+    return True, ""
+
+
+def _rl_after_flood(uid, chat_id, callback_id=None):
+    """Tell the flooder once, and flag repeat offenders for admin review."""
+    try:
+        if callback_id:
+            answer_callback(callback_id, f"⏳ Slow down — try again in {int(RL_COOLDOWN)}s", True)
+        else:
+            send_message(chat_id, f"⏳ *Slow down!* You're sending too fast — I'll ignore messages for {int(RL_COOLDOWN)} seconds.")
+        s = _RL.get(uid)
+        if s and len(s["strikes"]) >= RL_STRIKES:
+            s["strikes"] = []
+            abuse_flag(uid, "flood", f"Hit the rate limit {RL_STRIKES} times in 10 minutes")
+    except Exception as e:
+        print(f"⚠️ rate-limit notice: {e}")
+
+
+_rl_orig_cb = handle_callback
+_rl_orig_msg = handle_message
+
+
+def handle_callback(callback):                                   # noqa: F811
+    try:
+        uid = callback["from"]["id"]
+        ok_, why = rl_check(uid, "cb", callback.get("data"))
+    except Exception:
+        return _rl_orig_cb(callback)
+    if not ok_:
+        try:
+            if why == "flood":
+                _rl_after_flood(uid, (callback.get("message") or {}).get("chat", {}).get("id", uid), callback.get("id"))
+            else:
+                answer_callback(callback.get("id"), "")           # stop the button's spinner, nothing else
+        except Exception:
+            pass
+        return None
+    return _rl_orig_cb(callback)
+
+
+def handle_message(message, *a, **k):                            # noqa: F811
+    try:
+        uid = message["from"]["id"]
+        ok_, why = rl_check(uid, "msg")
+    except Exception:
+        return _rl_orig_msg(message, *a, **k)
+    if not ok_:
+        if why == "flood":
+            _rl_after_flood(uid, message["chat"]["id"])
+        return None
+    return _rl_orig_msg(message, *a, **k)
+
+
+def _rl_screen():
+    on = RL_ENABLED and kv_get("ratelimit", "1") != "0"
+    top = sorted(_RL_STATS["blocked"].items(), key=lambda x: -x[1])[:5]
+    t = (f"*🚦 RATE LIMITING*\n\nStatus: *{'ON' if on else 'OFF'}*\n"
+         f"Limit: `{RL_MAX}` taps/messages per `{int(RL_WINDOW)}s`, then ignored for `{int(RL_COOLDOWN)}s`\n"
+         f"Accidental double taps (same button < `{RL_DEDUPE}s`) are ignored.\n"
+         f"Admins are never limited.\n\n"
+         f"Since the bot started: `{_RL_STATS['dropped']}` updates dropped · `{_RL_STATS['dups']}` double taps\n")
+    if top:
+        t += "\n*Most limited users*\n" + "\n".join(f"• `{u}` — {n}×" for u, n in top)
+    return t, _fp_kb([_fp_btn(f"🔔 {'Turn OFF' if on else 'Turn ON'}", "p2_rltog")], [_fp_btn("🔙 Admin Panel", "admin_panel")])
+
+
+def _p2_r_rl(callback, data, uid, chat_id, mid):
+    if not is_admin(uid):
+        return True
+    if data == "p2_rltog":
+        kv_set("ratelimit", "0" if kv_get("ratelimit", "1") != "0" else "1")
+        audit(uid, "ratelimit_toggle", "", kv_get("ratelimit", "1"))
+    t, kb = _rl_screen()
+    edit_message(chat_id, mid, t, kb)
+    return True
+
+
+_P2_ROUTES.append(("p2_rl", _p2_r_rl))
+_P2_ADMIN_ROWS.append([_fp_btn("🚦 Rate limiting", "p2_rl")])
+
+
+# ---------------------------------------------------------------- CONTINUOUS FILE-PRESENCE CHECK
+PRES_INTERVAL = float(os.environ.get("FILES_PRESENCE_INTERVAL", 30))     # how often every running bot's script is checked
+PRES_GRACE    = float(os.environ.get("FILES_PRESENCE_GRACE", 60))        # missing this long (and on 2+ checks) before we act
+_PRES = {}                                                                # dep_id -> {"first": ts, "seen": n, "killed": bool}
+
+
+def files_presence_tick(now_ts=None):
+    """A bot marked 'active' whose script isn't on disk is NOT running: stop any orphan process, forget its PID and tell the
+    owner once. The row stays 'active' so the files guard / Restart can restore it and bring it back. -> [dep ids stopped]"""
+    now_ts = now_ts if now_ts is not None else time.time()
+    rows = _q("SELECT deployment_id, user_id, file_name, proc_pid FROM deployments WHERE status = 'active' AND file_name IS NOT NULL",
+              (), "all") or []
+    live_ids = set()
+    acted = []
+    for dep_id, uid, fname, pid in rows:
+        live_ids.add(dep_id)
+        try:
+            if dep_files_ok(uid, dep_id, fname):
+                st = _PRES.pop(dep_id, None)
+                if st and st["killed"]:                                  # files are back: bring the bot up again
+                    try:
+                        enqueue_relaunch(dep_id, reason="startup", bypass_cap=True)
+                    except Exception as e:
+                        print(f"⚠️ presence relaunch #{dep_id}: {e}")
+                continue
+            st = _PRES.setdefault(dep_id, {"first": now_ts, "seen": 0, "killed": False})
+            st["seen"] += 1
+            if st["killed"] or st["seen"] < 2 or now_ts - st["first"] < PRES_GRACE or dep_id in _guard_busy:
+                continue
+            if pid:
+                try:
+                    kill_deployment_process(pid)
+                except Exception as e:
+                    print(f"⚠️ presence kill #{dep_id}: {e}")
+            _q("UPDATE deployments SET proc_pid = NULL WHERE deployment_id = ?", (dep_id,))
+            with deployment_lock:
+                active_deployments.pop(dep_id, None)
+            st["killed"] = True
+            acted.append(dep_id)
+            audit(0, "files_missing", dep_id, f"script gone from disk; stopped pid {pid}")
+            if notif_allows(uid, "crash", "failed"):
+                send_message(uid, f"🗂 *Bot #{dep_id} is NOT running*\n\nIts file `{_tk_esc(display_filename(fname))}` is no longer on the server, "
+                                  f"so I stopped it." + ("\nI'll try to restore it from your GitHub backup automatically." if FILES_REPO_ENABLED
+                                                          else "\nRestart will ask you to upload it again."),
+                             _fp_kb([_fp_btn("♻️ Restore & restart", f"restart_deploy_{dep_id}")], [_fp_btn("📦 Open bot", f"view_deploy_{dep_id}")]))
+        except Exception as e:
+            print(f"⚠️ presence check #{dep_id}: {e}")
+    for k in [k for k in _PRES if k not in live_ids]:                    # bot stopped / deleted meanwhile
+        _PRES.pop(k, None)
+    return acted
+
+
+def p2_presence_monitor():
+    sleep(45)
+    print("✅ File-presence monitor started")
+    while True:
+        try:
+            files_presence_tick()
+        except Exception as e:
+            print(f"⚠️ presence monitor: {e}")
+        sleep(PRES_INTERVAL)
+
+
+# =====================================================================================================
+# STATIC WEBSITE HOSTING — HTML / CSS / JS sites from a .zip upload or a GitHub repo.
+# A site is a normal deployment whose entry is a tiny generated stdlib server, so plans, restart, logs,
+# snapshots, transfer, the hang watchdog and the public /b/<id>/ URL all work unchanged.
+# =====================================================================================================
+SITE_MAX_MB    = int(os.environ.get("SITE_MAX_MB", "50") or 50)        # unpacked size limit
+SITE_MAX_FILES = int(os.environ.get("SITE_MAX_FILES", "3000") or 3000)
+
+SITE_SERVER_SRC = r'''# Generated static-site server (do not edit; replaced on redeploy)
+import os, re, sys, mimetypes
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import unquote, urlsplit
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.realpath(os.path.join(HERE, "site"))
+PORT = int(os.environ.get("PORT") or os.environ.get("BOT_PORT") or 8080)
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("font/woff2", ".woff2")
+_ATTR = re.compile(r'(\b(?:src|href|action|poster|data-src)\s*=\s*)(["\'])/(?!/)', re.I)
+_CSSU = re.compile(r'(url\(\s*)(["\']?)/(?!/)', re.I)
+_SRCSET = re.compile(r'(\bsrcset\s*=\s*)(["\'])([^"\']*)\2', re.I)
+
+
+def _prefix_srcset(m):
+    parts = [p.strip() for p in m.group(3).split(",")]
+    return m.group(1) + m.group(2) + ", ".join(("PFX" + p) if p.startswith("/") and not p.startswith("//") else p for p in parts) + m.group(2)
+
+
+class H(BaseHTTPRequestHandler):
+    server_version = "Site"
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, fmt, *a):
+        sys.stdout.write("%s %s\n" % (self.command, self.path)); sys.stdout.flush()
+
+    def _find(self, path):
+        rel = unquote(urlsplit(path).path).replace("\\", "/")
+        parts = [p for p in rel.split("/") if p not in ("", ".")]
+        if any(p == ".." or p.startswith(".") for p in parts):
+            return None
+        full = os.path.realpath(os.path.join(ROOT, *parts))
+        if full != ROOT and not full.startswith(ROOT + os.sep):
+            return None
+        if os.path.isdir(full):
+            if not rel.endswith("/") and parts:
+                return "REDIR"
+            for n in ("index.html", "index.htm"):
+                if os.path.isfile(os.path.join(full, n)):
+                    return os.path.join(full, n)
+            return None
+        if os.path.isfile(full):
+            return full
+        if not os.path.splitext(full)[1] and os.path.isfile(full + ".html"):
+            return full + ".html"
+        return None
+
+    def _serve(self, head):
+        f = self._find(self.path)
+        pfx = (self.headers.get("X-Forwarded-Prefix") or "").rstrip("/")
+        if f == "REDIR":
+            q = urlsplit(self.path)
+            self.send_response(301)
+            self.send_header("Location", q.path + "/" + ("?" + q.query if q.query else ""))
+            self.send_header("Content-Length", "0"); self.end_headers(); return
+        status = 200
+        if f is None:
+            f = os.path.join(ROOT, "404.html")
+            status = 404
+            if not os.path.isfile(f):
+                body = b"<!doctype html><meta charset=utf-8><title>404</title><h1>404 - Not found</h1>"
+                self.send_response(404); self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body))); self.end_headers()
+                if not head: self.wfile.write(body)
+                return
+        ctype = mimetypes.guess_type(f)[0] or "application/octet-stream"
+        with open(f, "rb") as fh:
+            data = fh.read()
+        if pfx and ctype in ("text/html", "text/css"):
+            try:
+                t = data.decode("utf-8")
+                t = _ATTR.sub(lambda m: m.group(1) + m.group(2) + pfx + "/", t)
+                t = _CSSU.sub(lambda m: m.group(1) + m.group(2) + pfx + "/", t)
+                t = _SRCSET.sub(lambda m: _prefix_srcset(m).replace("PFX", pfx), t)
+                data = t.encode("utf-8")
+            except Exception:
+                pass
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype += "; charset=utf-8"
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        try: self._serve(False)
+        except (BrokenPipeError, ConnectionResetError): pass
+
+    def do_HEAD(self):
+        try: self._serve(True)
+        except (BrokenPipeError, ConnectionResetError): pass
+
+    def _no(self):
+        self.send_response(405); self.send_header("Allow", "GET, HEAD"); self.send_header("Content-Length", "0"); self.end_headers()
+    do_POST = do_PUT = do_DELETE = do_PATCH = _no
+
+
+if __name__ == "__main__":
+    print("Static site on port %d, root %s" % (PORT, ROOT)); sys.stdout.flush()
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+'''
+
+_SITE_SKIP_DIRS = {"__macosx", ".git", ".github", "node_modules", ".svn", ".hg"}
+
+
+def site_inspect(zip_path):
+    """-> (ok, message, root_prefix). Looks for index.html at the top, or inside a single wrapper folder."""
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            infos = [i for i in z.infolist() if not i.is_dir()]
+            if not infos:
+                return False, "The zip is empty.", ""
+            if len(infos) > SITE_MAX_FILES:
+                return False, f"Too many files ({len(infos)}; limit {SITE_MAX_FILES}).", ""
+            if sum(i.file_size for i in infos) > SITE_MAX_MB * 1024 * 1024:
+                return False, f"Unpacked size is over {SITE_MAX_MB} MB.", ""
+            names = []
+            for i in infos:
+                n = i.filename.replace("\\", "/")
+                parts = [p for p in n.split("/") if p]
+                if not parts or parts[0].lower() in _SITE_SKIP_DIRS:
+                    continue
+                names.append("/".join(parts))
+            best = None
+            for n in names:
+                p = n.split("/")
+                if p[-1].lower() == "index.html" and len(p) <= 3:
+                    if best is None or len(p) < len(best.split("/")):
+                        best = n
+            if best is None:
+                return False, ("No `index.html` found at the top of the zip (or inside one folder). "
+                               "A website needs an `index.html` as its home page."), ""
+            prefix = "/".join(best.split("/")[:-1])
+            return True, "ok", (prefix + "/" if prefix else "")
+    except zipfile.BadZipFile:
+        return False, "That isn't a valid zip file.", ""
+    except Exception as e:
+        return False, f"Could not read the zip: {e}", ""
+
+
+def site_extract(zip_path, dest, prefix=""):
+    """Safe extraction of the site into `dest` (a fresh directory). -> (ok, message, file_count)."""
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    root = dest.resolve()
+    limit = SITE_MAX_MB * 1024 * 1024
+    total = count = 0
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            for i in z.infolist():
+                if i.is_dir():
+                    continue
+                n = i.filename.replace("\\", "/")
+                if prefix:
+                    if not n.startswith(prefix):
+                        continue
+                    n = n[len(prefix):]
+                parts = [p for p in n.split("/") if p not in ("", ".")]
+                if not parts or ".." in parts or parts[0].lower() in _SITE_SKIP_DIRS:
+                    continue
+                if (i.external_attr >> 16) & 0o170000 == 0o120000:          # symlink
+                    continue
+                target = (root.joinpath(*parts)).resolve()
+                if root != target and root not in target.parents:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(i) as src, open(target, "wb") as out:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > limit:
+                            return False, f"Unpacked size is over {SITE_MAX_MB} MB.", count
+                        out.write(chunk)
+                count += 1
+        if not (root / "index.html").exists():
+            return False, "No `index.html` at the site root after unpacking.", count
+        return True, "ok", count
+    except Exception as e:
+        return False, f"Unpack failed: {e}", count
+
+
+def site_find_root(folder):
+    """For a downloaded repo: the folder holding the built site (index.html), or None."""
+    folder = Path(folder)
+    for sub in ("", "dist", "build", "public", "docs", "site", "www", "_site", "out"):
+        p = folder / sub if sub else folder
+        if (p / "index.html").is_file():
+            return p
+    return None
+
+
+def site_install_server(deploy_folder):
+    p = Path(deploy_folder) / "site_server.py"
+    p.write_text(SITE_SERVER_SRC, encoding="utf-8")
+    return p
+
+
+def site_from_repo(deploy_folder, root, update_logs=None):
+    """Move a downloaded repo's site files into deploy_folder/site and install the server. -> file count."""
+    deploy_folder, root = Path(deploy_folder), Path(root)
+    site = deploy_folder / "site"
+    tmp = deploy_folder / "_site_tmp"
+    skip = _SITE_SKIP_DIRS | {"packages", "site", "_site_tmp", "node_modules"}
+    n = 0
+    tmp.mkdir(exist_ok=True)
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d.lower() not in skip or (Path(dp) != root and d.lower() == "site")]
+        for fn in fns:
+            src = Path(dp) / fn
+            if src.is_symlink():
+                continue
+            rel = src.relative_to(root)
+            dst = tmp / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            n += 1
+            if n > SITE_MAX_FILES:
+                raise RuntimeError(f"too many files (limit {SITE_MAX_FILES})")
+    if site.exists():
+        shutil.rmtree(site, ignore_errors=True)
+    tmp.rename(site)
+    site_install_server(deploy_folder)
+    return n
+
+
+def _site_deploy_hook(temp_file, deploy_folder, update_logs):
+    """Called by deploy_with_logs_enhanced for a .zip upload. -> (ok, message). Leaves the generated server
+    in place of the zip; the caller then treats site_server.py as the entry script."""
+    ok, msg, prefix = site_inspect(temp_file)
+    if not ok:
+        return False, msg
+    ok, msg, n = site_extract(temp_file, Path(deploy_folder) / "site", prefix)
+    if not ok:
+        shutil.rmtree(Path(deploy_folder) / "site", ignore_errors=True)
+        return False, msg
+    site_install_server(deploy_folder)
+    update_logs(f"🌐 Website unpacked: {n} file(s)")
+    return True, "ok"
+
+
+def site_is(dep_id):
+    d = _fp_dep(dep_id)
+    return bool(d and str((d.get("env") or {}).get("SITE_MODE")) == "1")
+
+
+def site_update_zip(dep_id, zip_path):
+    """Replace a hosted site's files from a new zip (the server reads from disk, so no restart is needed)."""
+    d = _fp_dep(dep_id)
+    if not d or not site_is(dep_id):
+        return False, "This deployment isn't a website."
+    ok, msg, prefix = site_inspect(zip_path)
+    if not ok:
+        return False, msg
+    folder = Path(get_deploy_folder(d["owner"], dep_id))
+    new, old = folder / "site.new", folder / "site.old"
+    shutil.rmtree(new, ignore_errors=True); shutil.rmtree(old, ignore_errors=True)
+    ok, msg, n = site_extract(zip_path, new, prefix)
+    if not ok:
+        shutil.rmtree(new, ignore_errors=True)
+        return False, msg
+    try:
+        snapshot_create(dep_id, "before site update")
+    except Exception:
+        pass
+    cur = folder / "site"
+    if cur.exists():
+        cur.rename(old)
+    new.rename(cur)
+    shutil.rmtree(old, ignore_errors=True)
+    try:
+        site_install_server(folder)                      # also refreshes the server if it was upgraded
+    except Exception:
+        pass
+    return True, f"{n} file(s) published."
+
+
+def _p2_r_site(callback, data, uid, chat_id, mid):
+    """p2_site_<id> (screen) / p2_siteup_<id> (ask for a zip)."""
+    m = re.match(r"p2_site(up)?_(\d+)$", data)
+    if not m:
+        return False
+    dep_id = int(m.group(2))
+    d = _fp_own(uid, dep_id)
+    if not d:
+        edit_message(chat_id, mid, "❌ Not found", _fp_kb([_fp_btn("🔙 Back", "my_deployments")]))
+        return True
+    back = _fp_kb([_fp_btn("🔙 Tools", f"fp_tools_{dep_id}")])
+    if not site_is(dep_id):
+        edit_message(chat_id, mid, "🌐 This deployment is a bot, not a website.", back)
+        return True
+    if m.group(1):
+        set_user_step(uid, 'p2_siteupd', edit_dep=dep_id)
+        edit_message(chat_id, mid, "🌐 Send the new site as a `.zip` (with `index.html` at the top). It replaces "
+                     "the current files; a rollback point is saved first.",
+                     _fp_kb([_fp_btn("❌ Cancel", f"p2_site_{dep_id}")]))
+        return True
+    url = public_url_for(dep_id)
+    edit_message(chat_id, mid, f"*🌐 WEBSITE — #{dep_id}*\n\n"
+                 + (f"URL: {url}\n\n" if url else "⚠️ The host has no public URL configured, so the site can't be "
+                    "opened from outside yet.\n\n")
+                 + "Update by uploading a new zip. Pure static hosting: HTML, CSS, JS, images, fonts. "
+                 "No PHP or server code.",
+                 _fp_kb([_fp_btn("📤 Update site (zip)", f"p2_siteup_{dep_id}")], [_fp_btn("🔙 Tools", f"fp_tools_{dep_id}")]))
+    return True
+
+
+_P2_ROUTES.append(("p2_site", _p2_r_site))
+
+
 def _p2_route(callback, data, uid, chat_id, mid):
     for prefix, fn in _P2_ROUTES:
         if data.startswith(prefix):
@@ -22505,6 +23110,7 @@ def main():
     threading.Thread(target=p2_abuse_monitor,           daemon=True, name="AbuseFlags").start()
     threading.Thread(target=p2_summary_monitor,         daemon=True, name="DailySummary").start()
     threading.Thread(target=p2_bv_monitor,              daemon=True, name="BackupVerify").start()
+    threading.Thread(target=p2_presence_monitor,        daemon=True, name="FilesPresence").start()
     if FILES_REPO_ENABLED:
         threading.Thread(target=_files_sync_thread,     daemon=True, name="FilesRepoSync").start()
 
