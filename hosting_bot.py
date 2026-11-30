@@ -1982,7 +1982,7 @@ def _env_dict_to_text(env_vars: dict) -> str:
 
 _ENV_KEY_RE   = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 _ENV_COLON_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\s*:\s+(\S.*)$')
-_PLATFORM_ENV_KEYS = {'PORT', 'BOT_PORT', 'GITHUB_DEPLOY_TOKEN'}   # added by the platform, not typed by the user
+_PLATFORM_ENV_KEYS = {'PORT', 'BOT_PORT', 'GITHUB_DEPLOY_TOKEN', 'SITE_MODE'}   # added by the platform, not typed by the user
 
 
 def parse_env_input(text) -> tuple:
@@ -7895,6 +7895,9 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
                 active_deployments[deployment_db_id] = proc_pid
 
             expire_str = "Never (lifetime)" if is_lifetime else expire_time.strftime('%Y-%m-%d %H:%M')
+            _sl_t, _sl_u = site_link_block(deployment_db_id)
+            _sl_rows = ([[{"text": "🌐 Open website", "url": _sl_u}]] if _sl_u else []) + \
+                       ([[{"text": "🛠 Website tools", "callback_data": f"p2_site_{deployment_db_id}"}]] if _sl_t else [])
             edit_message(chat_id, status_message_id,
                 f"*🎉 GITHUB DEPLOYMENT SUCCESSFUL!*\n\n"
                 f"🐙 *Repo:* `{owner}/{repo}`\n"
@@ -7904,8 +7907,8 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
                 f"📋 *Plan:* {plan.upper()}\n"
                 f"📅 *Expires:* `{expire_str}`\n"
                 f"{env_names_line(env_vars_dict)}"
-                f"🆔 *ID:* `{deployment_db_id}`",
-                {"inline_keyboard": [
+                f"🆔 *ID:* `{deployment_db_id}`" + _sl_t,
+                {"inline_keyboard": _sl_rows + [
                     [{"text": "📄 Runtime Logs",  "callback_data": f"view_runtime_logs_{deployment_db_id}"}],
                     [{"text": "🔄 Restart",        "callback_data": f"restart_deploy_{deployment_db_id}"}],
                     [{"text": "📦 My Deployments", "callback_data": "my_deployments"}],
@@ -8225,6 +8228,12 @@ def deploy_with_logs_enhanced(chat_id, user_id, temp_file, requirements_text, en
             if failed:
                 success_text += f"\n\n⚠️ *Partial Success:* {len(failed)} package(s) failed to install"
             
+            _sl_t, _sl_u = site_link_block(deployment_db_id)
+            if _sl_t:
+                success_text += _sl_t
+                _sl_rows = ([[{"text": "🌐 Open website", "url": _sl_u}]] if _sl_u else []) + \
+                           [[{"text": "🛠 Website tools", "callback_data": f"p2_site_{deployment_db_id}"}]]
+                success_keyboard = {"inline_keyboard": _sl_rows + success_keyboard["inline_keyboard"]}
             edit_message(chat_id, status_message_id, success_text, success_keyboard)
             
             if proc_pid:
@@ -9654,6 +9663,10 @@ def view_deployment(chat_id, message_id, user_id, dep_id):
         text += uptime_block(dep_id, start_str)
     except Exception as _e:
         print(f"⚠️ uptime block failed: {_e}")
+    try:
+        text += site_link_block(dep_id)[0] if status == "active" else ""
+    except Exception:
+        pass
     try:
         _pzb = pause_view_block(dep_id)
         if _pzb:
@@ -17193,6 +17206,14 @@ def p2_proxy(h, method, dep_id, rest):
     _is_site = bool(d and str((d.get("env") or {}).get("SITE_MODE")) == "1")
     if not d or not (_is_site or (r and r[0])) or d["status"] != 'active' or get_ban_info(d["owner"]):
         _p2_send(h, 404, "Not found"); return
+    if _is_site and d.get("expire"):                       # plan ended but the sweeper hasn't run yet
+        try:
+            _ex = datetime.fromisoformat(str(d["expire"]))
+            _pl = _q("SELECT plan FROM deployments WHERE deployment_id = ?", (dep_id,), fetch='one')
+            if _ex < datetime.now() and not (_pl and _pl[0] == "lifetime"):
+                _p2_send(h, 404, "This website's plan has ended"); return
+        except Exception:
+            pass
     port = d["env"].get("PORT") or d["env"].get("BOT_PORT")
     if not str(port).isdigit():
         _p2_send(h, 502, "This bot has no web port"); return
@@ -22599,6 +22620,20 @@ def _site_deploy_hook(temp_file, deploy_folder, update_logs):
     site_install_server(deploy_folder)
     update_logs(f"🌐 Website unpacked: {n} file(s)")
     return True, "ok"
+
+
+def site_link_block(dep_id):
+    """-> (text, url) for a website deployment, ('', None) for a normal bot."""
+    try:
+        if not site_is(dep_id):
+            return "", None
+        url = public_url_for(dep_id)
+    except Exception:
+        return "", None
+    if url:
+        return f"\n\n🌐 *Your website is live:*\n{url}", url
+    return ("\n\n🌐 *Website deployed*, but this host has no public URL configured yet "
+            "(admin: set `PUBLIC_BASE_URL`), so it can't be opened from outside."), None
 
 
 def site_is(dep_id):
