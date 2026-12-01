@@ -9913,6 +9913,7 @@ def handle_free_deployment(chat_id, user_id, message_id=None):
         f"• Environment variables (KEY=VALUE, one per line)"
     )
     
+    text = _site_text(text)
     if message_id:
         edit_message(chat_id, message_id, text,
                     {"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "main_menu"}]]})
@@ -9987,6 +9988,7 @@ def handle_paid_deployment(chat_id, user_id, message_id, plan, duration, cost_co
             f"*Note:* All environment variables will be available via os.environ.get('KEY')"
         )
     
+    text = _site_text(text)
     edit_message(chat_id, message_id, text,
                 {"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "deploy_new"}]]})
 
@@ -10099,6 +10101,7 @@ def get_main_menu(user_id):
             [{"text": f"{verified_badge} Join Channel",         "callback_data": "check_verification"}],
             [{"text": "📤 Deploy New Bot",                       "callback_data": "deploy_new"}],
             [{"text": "🐙 Deploy from GitHub",                   "callback_data": "github_deploy"}],
+            [{"text": "🌐 Host Website",                         "callback_data": "p2_web"}],
             [{"text": f"{premium_badge} Free Deployment (24h)", "callback_data": "free_deployment"}],
             [{"text": "📦 My Deployments",                      "callback_data": "my_deployments"},
              {"text": "🧰 More",                                 "callback_data": "fp_more"}],
@@ -13928,14 +13931,25 @@ def handle_message(message):
             ALLOWED_BOT_EXTS = {'.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.zip'}
             ext = os.path.splitext(file_name)[1].lower()
 
+            if user_step.get('site') and ext != '.zip':
+                send_message(chat_id, "🌐 *Host Website* needs a `.zip` of your site (with `index.html` at the top).\n\n"
+                                      "To deploy a bot file instead, use 📤 *Deploy New Bot* in the menu.",
+                             {"inline_keyboard": [[{"text": "🏠 Menu", "callback_data": "main_menu"}]]})
+                return
+            if ext == '.zip' and not user_step.get('site'):
+                send_message(chat_id, "🌐 That looks like a website zip.\n\nWebsites have their own flow — tap *Host Website* "
+                                      "(it uses the same plans).",
+                             {"inline_keyboard": [[{"text": "🌐 Host Website", "callback_data": "p2_web"}],
+                                                  [{"text": "🏠 Menu", "callback_data": "main_menu"}]]})
+                return
             if ext not in ALLOWED_BOT_EXTS:
                 send_message(chat_id,
                     f"❌ Unsupported file type `{ext}`.\n\n"
                     "Supported:\n"
                     "• `.py` — Python bots (Telegram, Discord, WhatsApp…)\n"
                     "• `.js` / `.mjs` — Node.js bots\n"
-                    "• `.ts` / `.tsx` / `.jsx` — TypeScript / JSX bots\n"
-                    "• `.zip` — a *website* (HTML/CSS/JS with `index.html`)\n\n"
+                    "• `.ts` / `.tsx` / `.jsx` — TypeScript / JSX bots\n\n"
+                    "Websites (HTML/CSS/JS): use 🌐 *Host Website* in the menu.\n"
                     "Multi-file bots: deploy them from GitHub.")
                 return
 
@@ -14654,7 +14668,7 @@ def maintenance_on():
 MAINT_TEXT = ("🛠️ *Maintenance mode*\n\nThe host is being updated, so new deployments, uploads and restarts are "
               "paused for a moment. Your running bots are *not* affected. Please try again shortly.")
 
-_MAINT_BLOCKED = ("deploy_new", "github_deploy", "free_deployment", "restart_deploy_", "restart_free_",
+_MAINT_BLOCKED = ("deploy_new", "github_deploy", "p2_webzip", "p2_webgh", "p2_wp_", "free_deployment", "restart_deploy_", "restart_free_",
                   "reactivate_premium_", "continue_as_free_", "gh_pay_", "fp_rbok_", "fp_restore_")
 
 
@@ -15082,6 +15096,11 @@ def apply_zip_to_deployment(dep, zip_path, label="restore"):
         snapshot_create(dep["id"], f"before-{label}")
         dep["folder"].mkdir(parents=True, exist_ok=True)
         strip_foreign_symlinks(dep["folder"])
+        try:
+            if (root / "site").is_dir() and site_is(dep["id"]):     # website: restore the site exactly, drop later pages
+                shutil.rmtree(dep["folder"] / "site", ignore_errors=True)
+        except Exception:
+            pass
         shutil.copytree(root, dep["folder"], dirs_exist_ok=True)
         envf = root / ".env"
         if envf.exists():
@@ -15155,6 +15174,27 @@ def _autodeploy_run(dep_id):
             send_message(owner_id, f"🚫 *Auto-deploy #{dep_id} rejected* — the new commit tries to access other "
                                    f"users' bots or data. Your running bot was left unchanged.")
             audit(owner_id, "autodeploy_rejected", dep_id, d["repo"])
+            return
+        if site_is(dep_id):
+            # website: publish the repo's built site into ./site (the server reads from disk — no restart needed)
+            sroot = site_find_root(tmp)
+            if sroot is None:
+                send_message(owner_id, f"⚠️ *Auto-deploy #{dep_id}* — the new commit has no `index.html` "
+                                       f"(root, `dist/`, `build/`, `public/`, `docs/`…). Your live site was left unchanged.")
+                return
+            snapshot_create(dep_id, "before-auto-deploy")
+            try:
+                n = site_from_repo(d["folder"], sroot, runtime_dirs=False)
+            except Exception as e:
+                send_message(owner_id, f"⚠️ *Auto-deploy #{dep_id}* — couldn't publish the site: {escape_md_v1(str(e))}. "
+                                       f"Roll back from Snapshots if the site looks wrong.")
+                return
+            try:
+                files_repo_async_save(dep_id, "auto-deploy")
+            except Exception:
+                pass
+            send_message(owner_id, f"🚀 *Auto-deploy #{dep_id} done* — {n} file(s) from `{d['repo']}` are live.",
+                         _fp_kb([_fp_btn("🌐 Website", f"p2_site_{dep_id}")]))
             return
         snapshot_create(dep_id, "before-auto-deploy")
         strip_foreign_symlinks(d["folder"])
@@ -16776,7 +16816,7 @@ def _p2_redispatch(uid, pend):
 
 def _p2_pin_gate(data, uid, chat_id, mid):
     """-> True if the callback was intercepted (PIN prompt shown)."""
-    if data in _PIN_NEEDED_FOR_DEPLOY or data.startswith(("plan_", "gh_plan_")):
+    if data in _PIN_NEEDED_FOR_DEPLOY or data.startswith(("plan_", "gh_plan_", "p2_wp_")):
         if not pin_is_set(uid):
             _p2_pin_start_set(uid, chat_id, mid, {"data": data}, "You must set a PIN before deploying.\n\n")
             return True
@@ -22579,12 +22619,12 @@ def site_install_server(deploy_folder):
     return p
 
 
-def site_from_repo(deploy_folder, root, update_logs=None):
+def site_from_repo(deploy_folder, root, update_logs=None, runtime_dirs=True):
     """Move a downloaded repo's site files into deploy_folder/site and install the server. -> file count."""
     deploy_folder, root = Path(deploy_folder), Path(root)
     site = deploy_folder / "site"
     tmp = deploy_folder / "_site_tmp"
-    skip = _SITE_SKIP_DIRS | {"packages", "site", "_site_tmp", "node_modules"}
+    skip = _SITE_SKIP_DIRS | {"_site_tmp", "node_modules"} | ({"packages", "site"} if runtime_dirs else set())
     n = 0
     tmp.mkdir(exist_ok=True)
     for dp, dns, fns in os.walk(root):
@@ -22703,6 +22743,109 @@ def _p2_r_site(callback, data, uid, chat_id, mid):
 
 
 _P2_ROUTES.append(("p2_site", _p2_r_site))
+
+
+
+# ---------------------------------------------------------------- 🌐 Host Website (own menu entry)
+_site_tl = threading.local()
+
+
+def _site_text(t):
+    """Inside the Host-Website flow, the shared plan screens ask for a .zip instead of a bot file."""
+    if not getattr(_site_tl, "on", False) or not isinstance(t, str):
+        return t
+    t = re.sub(r"📤 \*Send your[^\n]*\*", "📤 *Send your website as a `.zip`* (with `index.html` at the top)", t)
+    t = re.sub(r"After sending the file, send:\n(?:• [^\n]*\n?)+",
+               "Then tap *DEPLOY NOW* — no requirements or environment variables needed.\n", t)
+    t = re.sub(r"\n*\*Note:\* All environment variables[^\n]*", "", t)
+    return "🌐 *HOST WEBSITE*\n\n" + t
+
+
+def _site_plan_menu(uid):
+    kb = get_deploy_menu(uid)
+    m = {"plan_monthly": "p2_wp_monthly", "plan_yearly": "p2_wp_yearly", "free_deployment": "p2_wp_free",
+         "plan_lifetime": "p2_wp_lifetime"}
+    rows = []
+    for row in kb["inline_keyboard"]:
+        rows.append([dict(b, callback_data=m.get(b.get("callback_data"), b.get("callback_data"))) if "callback_data" in b else dict(b)
+                     for b in row])
+    return {"inline_keyboard": rows}
+
+
+def _p2_r_web(callback, data, uid, chat_id, mid):
+    """p2_web (intro) / p2_webzip (plans) / p2_webgh (repo prompt) / p2_webmy (my sites) / p2_wp_<plan>."""
+    if not (data.startswith("p2_web") or data.startswith("p2_wp_")):
+        return False
+    if not is_user_verified(uid):
+        send_verification_required(chat_id, uid, "User", mid)
+        return True
+    home = [{"text": "🔙 Host Website", "callback_data": "p2_web"}]
+    if data == "p2_web":
+        edit_message(chat_id, mid,
+                     "*🌐 HOST A WEBSITE*\n\n"
+                     "Publish a static website — HTML, CSS, JavaScript, images — and get a public link.\n\n"
+                     "• 📦 *Upload a .zip* — `index.html` at the top of the zip\n"
+                     "• 🐙 *From GitHub* — a repo with an `index.html` (also in `dist/`, `build/`, `public/`, `docs/`); "
+                     "it can auto-update on every push\n\n"
+                     "Same plans as bots: free (24h), monthly, yearly. Static only — no PHP or server code.",
+                     {"inline_keyboard": [
+                         [{"text": "📦 Upload a .zip", "callback_data": "p2_webzip"}],
+                         [{"text": "🐙 Deploy from GitHub", "callback_data": "p2_webgh"}],
+                         [{"text": "🗂 My websites", "callback_data": "p2_webmy"}],
+                         [{"text": "🔙 Menu", "callback_data": "main_menu"}]]})
+        return True
+    if data == "p2_webzip":
+        edit_message(chat_id, mid, "*🌐 HOST WEBSITE*\n\nChoose your plan:", _site_plan_menu(uid))
+        return True
+    if data == "p2_webgh":
+        set_user_step(uid, 'awaiting_github_url')
+        edit_message(chat_id, mid,
+                     "*🌐 HOST WEBSITE — FROM GITHUB*\n\n"
+                     "Send the repository URL of your site:\n\n"
+                     "`https://github.com/owner/repo`\n`owner/repo`\n`owner/repo@branch`\n\n"
+                     "The repo needs an `index.html` (root, or in `dist/`, `build/`, `public/`, `docs/`). "
+                     "Nothing is built on the server — commit the built site.\n"
+                     "Public and private repos work (private ones ask for a token).",
+                     {"inline_keyboard": [home]})
+        return True
+    if data == "p2_webmy":
+        rows = _q("SELECT deployment_id, status FROM deployments WHERE user_id = ? AND env_vars LIKE '%SITE_MODE%' "
+                  "ORDER BY deployment_id DESC LIMIT 20", (uid,), fetch='all') or []
+        rows = [r for r in rows if site_is(r[0])]
+        kb = [[{"text": f"🌐 #{r[0]} — {r[1]}", "callback_data": f"p2_site_{r[0]}"}] for r in rows]
+        kb.append(home)
+        edit_message(chat_id, mid, "*🗂 YOUR WEBSITES*\n\n" + ("Tap one for its link and update options."
+                     if rows else "_None yet._"), {"inline_keyboard": kb})
+        return True
+    m = re.match(r"p2_wp_(free|monthly|yearly|lifetime)$", data)
+    if not m:
+        return False
+    plan = m.group(1)
+    _site_tl.on = True
+    try:
+        if plan == "free":
+            handle_free_deployment(chat_id, uid, mid)
+        elif plan == "lifetime":
+            if not is_admin(uid):
+                answer_callback(callback.get("id"), "⛔ Admins only", show_alert=True)
+                return True
+            handle_paid_deployment(chat_id, uid, mid, "lifetime", 0, 0, 0)
+        elif plan == "monthly":
+            handle_paid_deployment(chat_id, uid, mid, "monthly", 30, PRICE_MONTHLY_COINS, PRICE_MONTHLY_STARS)
+        else:
+            handle_paid_deployment(chat_id, uid, mid, "yearly", 365, PRICE_YEARLY_COINS, PRICE_YEARLY_STARS)
+    finally:
+        _site_tl.on = False
+    st = get_user_step(uid) or {}
+    if st.get("step") == "awaiting_file":                  # mark the step so the upload handler expects a zip
+        set_user_step(uid, 'awaiting_file', plan=st.get('plan'), duration=st.get('duration'),
+                      cost_coins=st.get('cost_coins'), cost_stars=st.get('cost_stars'),
+                      payment_method=st.get('payment_method'), site=1)
+    return True
+
+
+_P2_ROUTES.append(("p2_web", _p2_r_web))
+_P2_ROUTES.append(("p2_wp_", _p2_r_web))
 
 
 def _p2_route(callback, data, uid, chat_id, mid):
