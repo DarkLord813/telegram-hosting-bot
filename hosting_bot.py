@@ -9621,6 +9621,12 @@ def view_deployment(chat_id, message_id, user_id, dep_id):
             keyboard["inline_keyboard"].append(
                 [{"text": "🆓 Continue Free (24h)", "callback_data": f"continue_as_free_{dep_id}"}])
     
+    try:
+        _ub = undo_button(dep_id) if status in ("crashed", "error", "failed") else None
+        if _ub:
+            keyboard["inline_keyboard"].append([_ub])
+    except Exception:
+        pass
     keyboard["inline_keyboard"].append([{"text": "✏️ Edit (env · requirements · code)", "callback_data": f"edit_deploy_{dep_id}"}])
     keyboard["inline_keyboard"].append([{"text": "🧰 Tools (logs · usage · schedule · share…)", "callback_data": f"fp_tools_{dep_id}"}])
     keyboard["inline_keyboard"].append([{"text": "💾 Download Backup (zip)", "callback_data": f"backup_deploy_{dep_id}"}])
@@ -16106,6 +16112,7 @@ def fp_tools_menu(chat_id, message_id, uid, dep_id):
                         [_fp_btn("⏰ Schedule", f"fp_sched_{dep_id}"), _fp_btn("🩺 Health check", f"fp_health_{dep_id}")],
                         [_fp_btn("🔗 Auto-deploy", f"fp_hook_{dep_id}"), _fp_btn("🤝 Share", f"fp_share_{dep_id}")],
                         [_fp_btn("🕘 Versions / rollback", f"fp_ver_{dep_id}"), _fp_btn("♻️ Restore zip", f"fp_restore_{dep_id}")],
+                        *([[undo_button(dep_id)]] if undo_button(dep_id) else []),
                         [_fp_btn(f"🗜 Ultra compress: {'ON' if st['compress'] else 'OFF'}", f"fp_comp_{dep_id}")],
                         [_fp_btn("🔍 Scan for secrets", f"p2_scan_{dep_id}"),
                          _fp_btn(f"🛡 Safe deploy: {'OFF' if _p2_safe_off(dep_id) else 'ON'}", f"p2_safe_{dep_id}")],
@@ -16199,6 +16206,9 @@ def fp_share_menu(chat_id, message_id, uid, dep_id):
 def fp_versions_menu(chat_id, message_id, dep_id):
     snaps = snapshot_list(dep_id)
     rows = [[_fp_btn(f"⏪ {_snap_label(p)}"[:40], f"fp_rb_{dep_id}_{i}")] for i, p in enumerate(snaps)]
+    _ub = undo_button(dep_id)
+    if _ub:
+        rows.insert(0, [_ub])
     edit_message(chat_id, message_id, f"*🕘 VERSIONS — #{dep_id}*\n\nRollback points are saved automatically before "
                  f"edits, restores and auto-deploys (last {SNAP_KEEP}).\n\n" + ("" if snaps else "_None yet._"),
                  _fp_kb(*rows, [_fp_btn("📸 Save one now", f"fp_snap_{dep_id}")], [_fp_btn("🔙 Tools", f"fp_tools_{dep_id}")]))
@@ -22846,6 +22856,96 @@ def _p2_r_web(callback, data, uid, chat_id, mid):
 
 _P2_ROUTES.append(("p2_web", _p2_r_web))
 _P2_ROUTES.append(("p2_wp_", _p2_r_web))
+
+
+
+# ---------------------------------------------------------------- one-tap Undo / Redo (rollback)
+_P2_UNDO_BUSY = set()
+
+
+def _undo_candidate(dep_id):
+    """Newest snapshot taken right BEFORE a change (edit / restore / auto-deploy / site update / rollback)."""
+    try:
+        for sn in snapshot_list(dep_id):                  # newest first
+            if sn.stem.partition("__")[2].startswith("before"):
+                return sn
+    except Exception:
+        pass
+    return None
+
+
+def _undo_is_redo(sn):
+    return sn.stem.partition("__")[2].startswith(("before-rollback", "before-auto-rollback"))
+
+
+def undo_button(dep_id):
+    sn = _undo_candidate(dep_id)
+    if not sn:
+        return None
+    return _fp_btn("↪️ Redo (undo the rollback)" if _undo_is_redo(sn) else "⏪ Undo last change", f"p2_undo_{dep_id}")
+
+
+def _p2_r_undo(callback, data, uid, chat_id, mid):
+    m = re.match(r"p2_undo_(\d+)$", data)
+    if not m:
+        return False
+    dep_id = int(m.group(1))
+    d = _fp_own(uid, dep_id)
+    back = _fp_kb([_fp_btn("🕘 Versions", f"fp_ver_{dep_id}")], [_fp_btn("🔙 Deployment", f"view_deploy_{dep_id}")])
+    if not d:
+        edit_message(chat_id, mid, "❌ Not found", _fp_kb([_fp_btn("🔙 Back", "my_deployments")]))
+        return True
+    sn = _undo_candidate(dep_id)
+    if not sn:
+        edit_message(chat_id, mid, "ℹ️ *Nothing to undo yet.*\n\nA restore point is saved automatically before every "
+                     "edit, restore, auto-deploy or site update.", back)
+        return True
+    if dep_id in _P2_UNDO_BUSY:                              # double tap
+        return True
+    _P2_UNDO_BUSY.add(dep_id)
+    try:
+        redo = _undo_is_redo(sn)
+        label = _snap_label(sn)
+        edit_message(chat_id, mid, f"⏳ {'Redoing' if redo else 'Undoing'}… restoring `{label}`", None)
+        ok, msg = apply_zip_to_deployment(d, sn, "rollback")
+        if not ok:
+            edit_message(chat_id, mid, f"❌ *Couldn't {'redo' if redo else 'undo'}*\n\n{msg}", back)
+            return True
+        extra = ""
+        try:
+            _edit_push(dep_id, "rollback")
+        except Exception:
+            pass
+        status_line = ""
+        if site_is(dep_id):
+            status_line = "🌐 The site is already serving the restored files."
+        elif d["status"] in ("active", "crashed"):
+            try:
+                _fp_restart(dep_id, "rollback")
+                sleep(4)
+                status_line = ("✅ Restarted and running." if _p2_alive(dep_id) else
+                               "⚠️ Restarted, but it isn't running yet — check the logs.")
+            except Exception as e:
+                status_line = f"⚠️ Files restored, but the restart failed ({str(e)[:60]}). Tap Restart."
+        else:
+            status_line = "ℹ️ Files restored. The deployment is not running, so nothing was restarted."
+        try:
+            audit(uid, "undo" if not redo else "redo", dep_id, sn.name)
+        except Exception:
+            pass
+        edit_message(chat_id, mid,
+                     f"{'↪️ *Redone' if redo else '⏪ *Undone'} — #{dep_id}*\n\nRestored: `{label}`\n{status_line}\n\n"
+                     f"Your files from just before are saved too, so you can {'undo again' if redo else 'redo this'} "
+                     f"with one tap.",
+                     _fp_kb([undo_button(dep_id) or _fp_btn("🕘 Versions", f"fp_ver_{dep_id}")],
+                            [_fp_btn("📜 Logs", f"fp_logs_{dep_id}"), _fp_btn("🕘 Versions", f"fp_ver_{dep_id}")],
+                            [_fp_btn("🔙 Deployment", f"view_deploy_{dep_id}")]))
+    finally:
+        _P2_UNDO_BUSY.discard(dep_id)
+    return True
+
+
+_P2_ROUTES.append(("p2_undo_", _p2_r_undo))
 
 
 def _p2_route(callback, data, uid, chat_id, mid):
