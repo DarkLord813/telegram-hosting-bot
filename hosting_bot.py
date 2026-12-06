@@ -1982,7 +1982,7 @@ def _env_dict_to_text(env_vars: dict) -> str:
 
 _ENV_KEY_RE   = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 _ENV_COLON_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\s*:\s+(\S.*)$')
-_PLATFORM_ENV_KEYS = {'PORT', 'BOT_PORT', 'GITHUB_DEPLOY_TOKEN', 'SITE_MODE'}   # added by the platform, not typed by the user
+_PLATFORM_ENV_KEYS = {'PORT', 'BOT_PORT', 'GITHUB_DEPLOY_TOKEN', 'SITE_MODE', 'WEB_MODE'}   # added by the platform, not typed by the user
 
 
 def parse_env_input(text) -> tuple:
@@ -7557,9 +7557,9 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
                        env_vars_dict, plan, duration,
                        cost_coins, cost_stars, payment_method,
                        is_free=False, main_file_name=None,
-                       skip_security=False):
+                       skip_security=False, local_zip=None, zip_prefix=""):
     """
-    Full deployment flow for a GitHub repo:
+    Full deployment flow for a GitHub repo (or, with local_zip, an uploaded Node.js / Python website project):
     download → detect requirements → install → launch.
     """
     if plan == "lifetime" and not is_admin(user_id):
@@ -7572,7 +7572,8 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
                      {"inline_keyboard": [[{"text": "📦 My Deployments", "callback_data": "my_deployments"}]]})
         return False
 
-    status_msg = send_message(chat_id, "```\n🐙 GITHUB DEPLOYMENT STARTING\n```", None)
+    _title = "🌐 WEBSITE DEPLOY" if local_zip else "🐙 GITHUB DEPLOY"
+    status_msg = send_message(chat_id, f"```\n{_title.replace('DEPLOY', 'DEPLOYMENT STARTING')}\n```", None)
     status_message_id = status_msg.get('result', {}).get('message_id') if status_msg else None
     logs = []
 
@@ -7581,7 +7582,7 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
         if status_message_id:
             try:
                 edit_message(chat_id, status_message_id,
-                             f"```\n🐙 GITHUB DEPLOY\n\n{chr(10).join(logs[-25:])[-3000:]}\n```", None)
+                             f"```\n{_title}\n\n{chr(10).join(logs[-25:])[-3000:]}\n```", None)
             except Exception:
                 pass
 
@@ -7608,7 +7609,17 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
         packages_dir.mkdir(exist_ok=True)
 
         # ── Download repo ────────────────────────────────────────────
-        if not download_github_repo(owner, repo, branch, deploy_folder, token, update_logs):
+        if local_zip:
+            _zok, _zmsg, _zn = site_extract(local_zip, deploy_folder, zip_prefix, require_index=False,
+                                            extra_skip=_PROJECT_SKIP)
+            if not _zok:
+                shutil.rmtree(deploy_folder, ignore_errors=True)
+                edit_message(chat_id, status_message_id, f"❌ *Couldn't unpack your zip*\n\n{escape_md_v1(_zmsg)}",
+                             {"inline_keyboard": [[{"text": "🌐 Host Website", "callback_data": "p2_web"}]]})
+                return False
+            update_logs(f"📦 Unpacked {_zn} file(s)")
+            packages_dir.mkdir(exist_ok=True)
+        elif not download_github_repo(owner, repo, branch, deploy_folder, token, update_logs):
             edit_message(chat_id, status_message_id,
                 "❌ *GitHub download failed.*\n\n"
                 "• For private repos: ensure the token has `repo` scope\n"
@@ -7619,7 +7630,7 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
 
         # ── Static website (no bot entry point, but an index.html) ───
         _gh_site = False
-        if not main_file_name and not find_main_file(deploy_folder) and not _find_node_main(deploy_folder):
+        if not local_zip and not main_file_name and not find_main_file(deploy_folder) and not _find_node_main(deploy_folder):
             _sroot = site_find_root(deploy_folder)
             if _sroot is not None:
                 try:
@@ -7656,6 +7667,11 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
         _gh_is_node = dest_script.suffix.lower() in _NODE_EXTS
 
         update_logs(f"🎯 Entry point: {dest_script.relative_to(deploy_folder)}")
+        if (local_zip or _web_intent_fresh(user_id)) and not _gh_site:
+            # a Node.js / Python WEBSITE (from Host Website): public link, runtime URL fix-up in the proxy
+            env_vars_dict = dict(env_vars_dict or {})
+            env_vars_dict['WEB_MODE'] = 'node' if _gh_is_node else 'python'
+            update_logs(f"🌐 Web app mode: {env_vars_dict['WEB_MODE']}")
 
         # ── Security scan of the main file ───────────────────────────
         if skip_security:
@@ -7674,6 +7690,16 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
                 update_logs("🚫 REJECTED: code tries to access other users' data / the host database")
                 _safe_remove_fresh_clone(deploy_folder, user_id, deploy_id)
                 reject_data_theft(chat_id, user_id, f"{owner}/{repo}", _theft)
+                return False
+            if blocked and local_zip:
+                update_logs(f"🚫 SECURITY BLOCK: {len(crit)} critical issue(s)")
+                shutil.rmtree(deploy_folder, ignore_errors=True)
+                edit_message(chat_id, status_message_id,
+                    "🚫 *Website not deployed — security check failed*\n\n"
+                    + "\n".join(f"• `{safe_md(str(c)[:110])}`" for c in list(crit)[:6])
+                    + "\n\nRemove the flagged code and upload again. (Deploying the same project from GitHub "
+                      "sends it to an admin for review instead.)",
+                    {"inline_keyboard": [[{"text": "🌐 Host Website", "callback_data": "p2_web"}]]})
                 return False
             if blocked:
                 update_logs(f"🚫 SECURITY BLOCK: {len(crit)} critical issue(s)")
@@ -7881,7 +7907,8 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
                  "\n".join(logs[-100:]), "GitHub bot running",
                  1 if is_free else 0, 0, ', '.join(frameworks),
                  json.dumps([]), str(deploy_id),
-                 "github", f"{owner}/{repo}", branch))
+                 ("upload" if local_zip else "github"), (None if local_zip else f"{owner}/{repo}"),
+                 (None if local_zip else branch)))
             deployment_db_id = c.lastrowid
             conn.commit()
             conn.close()
@@ -7898,10 +7925,13 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
             _sl_t, _sl_u = site_link_block(deployment_db_id)
             _sl_rows = ([[{"text": "🌐 Open website", "url": _sl_u}]] if _sl_u else []) + \
                        ([[{"text": "🛠 Website tools", "callback_data": f"p2_site_{deployment_db_id}"}]] if _sl_t else [])
+            if _sl_t:
+                kv_set(f"webintent_{user_id}", 0)
+            _src_lines = (f"📦 *Source:* uploaded zip\n" if local_zip else
+                          f"🐙 *Repo:* `{owner}/{repo}`\n🌿 *Branch:* `{branch}`\n")
             edit_message(chat_id, status_message_id,
-                f"*🎉 GITHUB DEPLOYMENT SUCCESSFUL!*\n\n"
-                f"🐙 *Repo:* `{owner}/{repo}`\n"
-                f"🌿 *Branch:* `{branch}`\n"
+                f"*🎉 {'WEBSITE' if local_zip else 'GITHUB'} DEPLOYMENT SUCCESSFUL!*\n\n"
+                + _src_lines +
                 f"🎯 *Entry:* `{display_filename(dest_script.name)}`\n"
                 f"🔧 *Framework:* {get_platform_label(frameworks)}\n"
                 f"📋 *Plan:* {plan.upper()}\n"
@@ -7921,14 +7951,14 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
             if log_file.exists():
                 err_tail = log_file.read_text(errors='replace')[-2500:].strip()
             edit_message(chat_id, status_message_id,
-                f"❌ *GITHUB DEPLOYMENT FAILED*\n\n"
-                f"Repo: `{owner}/{repo}@{branch}`\n\n"
+                f"❌ *{'WEBSITE' if local_zip else 'GITHUB'} DEPLOYMENT FAILED*\n\n"
+                + ("" if local_zip else f"Repo: `{owner}/{repo}@{branch}`\n\n") +
                 f"*Last output:*\n```\n{err_tail[-1500:]}\n```\n\n"
                 "Common fixes:\n"
-                "• Set `BOT_TOKEN` in env vars\n"
-                "• Check the main file name\n"
+                + ("• The app must listen on the `PORT` environment variable\n" if local_zip else "• Set `BOT_TOKEN` in env vars\n")
+                + "• Check the main file name\n"
                 "• Verify requirements are correct",
-                {"inline_keyboard": [[{"text": "🔄 Retry", "callback_data": "github_deploy"},
+                {"inline_keyboard": [[{"text": "🔄 Retry", "callback_data": "p2_web" if local_zip else "github_deploy"},
                                       {"text": "🏠 Menu",  "callback_data": "main_menu"}]]})
             return False
 
@@ -7952,6 +7982,23 @@ def deploy_with_logs_enhanced(chat_id, user_id, temp_file, requirements_text, en
                      {"inline_keyboard": [[{"text": "📦 My Deployments", "callback_data": "my_deployments"}]]})
         Path(temp_file).unlink(missing_ok=True)
         return False
+
+    if str(temp_file).lower().endswith('.zip'):
+        # a website zip: Node.js / Python projects run through the same pipeline as a GitHub repo
+        _zok, _zmsg, _zkind, _zpfx = site_zip_inspect(temp_file)
+        if _zok and _zkind in ('node', 'python'):
+            _ev = env_vars if isinstance(env_vars, dict) else (parse_env_input(env_vars)[0] if env_vars else {})
+            try:
+                return deploy_from_github(chat_id, user_id, "zip", Path(temp_file).name, "", None, dict(_ev or {}),
+                                          plan, duration, cost_coins, cost_stars, payment_method,
+                                          is_free=is_free, local_zip=temp_file, zip_prefix=_zpfx)
+            finally:
+                Path(temp_file).unlink(missing_ok=True)
+        if not _zok:
+            send_message(chat_id, f"❌ *Website not deployed*\n\n{escape_md_v1(_zmsg)}",
+                         {"inline_keyboard": [[{"text": "🏠 Menu", "callback_data": "main_menu"}]]})
+            Path(temp_file).unlink(missing_ok=True)
+            return False
 
     status_msg = send_message(chat_id, "```\n🚀 STARTING DEPLOYMENT\n```", None)
     if not status_msg:
@@ -12664,6 +12711,7 @@ def handle_callback(callback):
         if not is_user_verified(user_id):
             send_verification_required(chat_id, user_id, "User", message_id)
             return
+        kv_set(f"webintent_{user_id}", 0)                # plain bot deploy: never auto-public
         set_user_step(user_id, 'awaiting_github_url')
         edit_message(chat_id, message_id,
             "*🐙 DEPLOY FROM GITHUB*\n\n"
@@ -13986,7 +14034,7 @@ def handle_message(message):
                 except Exception as save_err:
                     send_message(chat_id, f"❌ Could not save file: {save_err}")
                     return
-                _zok, _zmsg, _ = site_inspect(_zt)
+                _zok, _zmsg, _zkind, _ = site_zip_inspect(_zt)
                 if not _zok:
                     try: _zt.unlink()
                     except Exception: pass
@@ -13999,10 +14047,15 @@ def handle_message(message):
                               plan=user_step.get('plan'), duration=user_step.get('duration'),
                               cost_coins=user_step.get('cost_coins'), cost_stars=user_step.get('cost_stars'),
                               payment_method=user_step.get('payment_method'), env_vars={})
+                _kind_txt = {"static": "Static website (HTML / CSS / JS)", "node": "Node.js web app",
+                             "python": "Python web app"}.get(_zkind, "Website")
                 _t = (f"*🌐 Website accepted*\n\n📁 `{escape_md_v1(file_name)}` ({format_file_size(len(file_bytes_content))})\n"
+                      f"🧩 Type: *{_kind_txt}*\n"
                       f"📋 Plan: `{(user_step.get('plan') or 'free').upper()}`\n\n"
-                      "Static hosting: HTML, CSS, JS, images. No PHP / server code. "
-                      "No environment variables are needed — tap *DEPLOY NOW*.")
+                      + ("No environment variables are needed — tap *DEPLOY NOW*." if _zkind == "static" else
+                         "Dependencies are installed automatically (`npm install` / `requirements.txt`). Your app must "
+                         "listen on the `PORT` environment variable.\n\nSend any environment variables as `KEY=VALUE` "
+                         "(one per line), then tap *DEPLOY NOW*."))
                 if scan_msg_id: edit_message(chat_id, scan_msg_id, _t, get_env_keyboard(0))
                 else: send_message(chat_id, _t, get_env_keyboard(0))
                 return
@@ -16119,7 +16172,7 @@ def fp_tools_menu(chat_id, message_id, uid, dep_id):
                         [_fp_btn("🌍 Public URL", f"p2_pub_{dep_id}"),
                          _fp_btn(f"🔁 Auto-renew: {'ON' if p2_autorenew_on(dep_id) else 'OFF'}", f"p2_ren_{dep_id}")],
                         [_fp_btn("🎁 Transfer bot", f"p2_xfs_{dep_id}")]]
-                        + ([[_fp_btn("🌐 Website", f"p2_site_{dep_id}")]] if site_is(dep_id) else [])
+                        + ([[_fp_btn("🌐 Website", f"p2_site_{dep_id}")]] if (site_is(dep_id) or web_is(dep_id)) else [])
                         + [[_fp_btn("🔙 Deployment", f"view_deploy_{dep_id}")]]))
 
 
@@ -17253,7 +17306,8 @@ def public_url_for(dep_id):
 def p2_proxy(h, method, dep_id, rest):
     r = _q("SELECT public FROM dep_settings WHERE deployment_id = ?", (dep_id,), fetch='one')
     d = _fp_dep(dep_id)
-    _is_site = bool(d and str((d.get("env") or {}).get("SITE_MODE")) == "1")
+    _is_web = bool(d and web_mode_of(d))
+    _is_site = bool(d and str((d.get("env") or {}).get("SITE_MODE")) == "1") or _is_web
     if not d or not (_is_site or (r and r[0])) or d["status"] != 'active' or get_ban_info(d["owner"]):
         _p2_send(h, 404, "Not found"); return
     if _is_site and d.get("expire"):                       # plan ended but the sweeper hasn't run yet
@@ -17281,15 +17335,22 @@ def p2_proxy(h, method, dep_id, rest):
         hdrs = {k: v for k, v in h.headers.items() if k.lower() not in _P2_HOP}
         hdrs["X-Forwarded-For"] = h.client_address[0]
         hdrs["X-Forwarded-Prefix"] = f"/b/{dep_id}"
+        if _is_web:                                          # we rewrite HTML/CSS, so ask for it uncompressed
+            for _k in [k for k in hdrs if k.lower() == "accept-encoding"]:
+                del hdrs[_k]
+            hdrs["Accept-Encoding"] = "identity"
         conn = _hc.HTTPConnection("127.0.0.1", int(port), timeout=25)
         try:
             conn.request(method, rest or "/", body=body, headers=hdrs)
             resp = conn.getresponse()
             data = resp.read(10_000_000)
+            _rh = resp.getheaders()
+            if _is_web and not any(k.lower() == "content-encoding" for k, _ in _rh):
+                data, _rh = _web_rewrite(dep_id, resp.getheader("Content-Type") or "", data, _rh)
             h.send_response(resp.status)
-            for k, v in resp.getheaders():
+            for k, v in _rh:
                 kl = k.lower()
-                if kl in _P2_HOP:
+                if kl in _P2_HOP or (kl == "content-length"):
                     continue
                 if kl == "set-cookie":                       # keep every bot's cookies inside its own /b/<id>/ path
                     v = re.sub(r';\s*Domain=[^;]*', '', v, flags=re.I)
@@ -22570,7 +22631,7 @@ def site_inspect(zip_path):
         return False, f"Could not read the zip: {e}", ""
 
 
-def site_extract(zip_path, dest, prefix=""):
+def site_extract(zip_path, dest, prefix="", require_index=True, extra_skip=()):
     """Safe extraction of the site into `dest` (a fresh directory). -> (ok, message, file_count)."""
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -22588,7 +22649,7 @@ def site_extract(zip_path, dest, prefix=""):
                         continue
                     n = n[len(prefix):]
                 parts = [p for p in n.split("/") if p not in ("", ".")]
-                if not parts or ".." in parts or parts[0].lower() in _SITE_SKIP_DIRS:
+                if not parts or ".." in parts or parts[0].lower() in _SITE_SKIP_DIRS or parts[0].lower() in extra_skip:
                     continue
                 if (i.external_attr >> 16) & 0o170000 == 0o120000:          # symlink
                     continue
@@ -22606,7 +22667,7 @@ def site_extract(zip_path, dest, prefix=""):
                             return False, f"Unpacked size is over {SITE_MAX_MB} MB.", count
                         out.write(chunk)
                 count += 1
-        if not (root / "index.html").exists():
+        if require_index and not (root / "index.html").exists():
             return False, "No `index.html` at the site root after unpacking.", count
         return True, "ok", count
     except Exception as e:
@@ -22621,6 +22682,170 @@ def site_find_root(folder):
         if (p / "index.html").is_file():
             return p
     return None
+
+
+_PROJECT_SKIP = ("node_modules", "venv", ".venv", "env", "__pycache__", ".idea", ".vscode", "packages")
+
+
+def site_project_kind(folder):
+    """What kind of website is in this (extracted) folder? -> 'node' | 'python' | 'static' | None"""
+    folder = Path(folder)
+    try:
+        pj = folder / "package.json"
+        if pj.is_file():
+            try:
+                data = json.loads(pj.read_text(errors="replace"))
+            except Exception:
+                data = {}
+            sc = (data.get("scripts") or {}) if isinstance(data, dict) else {}
+            if (isinstance(sc, dict) and sc.get("start")) or (isinstance(data, dict) and data.get("main")):
+                return "node"
+            if _find_node_main(folder) and not (folder / "index.html").is_file():
+                return "node"
+        if any(p.suffix.lower() == ".py" for p in folder.iterdir() if p.is_file()):
+            return "python"
+        if site_find_root(folder) is not None:
+            return "static"
+    except Exception:
+        pass
+    return None
+
+
+def site_zip_inspect(zip_path):
+    """-> (ok, message, kind, prefix). Validates a website zip and says what it is (static / node / python)."""
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            infos = [i for i in z.infolist() if not i.is_dir()]
+            if not infos:
+                return False, "The zip is empty.", None, ""
+            if len(infos) > SITE_MAX_FILES:
+                return False, f"Too many files ({len(infos)}; limit {SITE_MAX_FILES}). Don't include node_modules or venv.", None, ""
+            if sum(i.file_size for i in infos) > SITE_MAX_MB * 1024 * 1024:
+                return False, f"Unpacked size is over {SITE_MAX_MB} MB. Don't include node_modules or venv.", None, ""
+            tops = set()
+            for i in infos:
+                parts = [x for x in i.filename.replace("\\", "/").split("/") if x]
+                if parts and parts[0].lower() not in _SITE_SKIP_DIRS:
+                    tops.add(parts[0] if len(parts) > 1 else None)
+            prefix = (sorted(tops)[0] + "/") if len(tops) == 1 and None not in tops else ""
+    except zipfile.BadZipFile:
+        return False, "That isn't a valid zip file.", None, ""
+    except Exception as e:
+        return False, f"Could not read the zip: {e}", None, ""
+    tmp = Path(tempfile.mkdtemp(prefix="sk_"))
+    try:
+        ok, msg, _n = site_extract(zip_path, tmp, prefix, require_index=False, extra_skip=_PROJECT_SKIP)
+        if not ok:
+            return False, msg, None, ""
+        kind = site_project_kind(tmp)
+        if kind == "static":
+            ok2, msg2, pfx2 = site_inspect(zip_path)
+            return (True, "ok", "static", pfx2) if ok2 else (False, msg2, None, "")
+        if kind is None:
+            return False, ("I couldn't tell what kind of website this is. A zip needs one of:\n"
+                           "• `index.html` (static site)\n"
+                           "• `package.json` with a `start` script (Node.js app)\n"
+                           "• a Python entry file such as `app.py` / `main.py` / `server.py`"), None, ""
+        return True, "ok", kind, prefix
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def web_mode_of(dep):
+    try:
+        v = str((dep.get("env") or {}).get("WEB_MODE") or "")
+        return v if v in ("node", "python") else ""
+    except Exception:
+        return ""
+
+
+def web_is(dep_id):
+    d = _fp_dep(dep_id)
+    return bool(d and web_mode_of(d))
+
+
+def _web_intent_fresh(uid):
+    try:
+        return time.time() - float(kv_get(f"webintent_{uid}", "0") or 0) < 3600
+    except Exception:
+        return False
+
+
+_WEB_ATTR = re.compile(r'(\b(?:src|href|action|poster|data-src)\s*=\s*)(["\'])/(?!/)', re.I)
+_WEB_CSSU = re.compile(r'(url\(\s*)(["\']?)/(?!/)', re.I)
+_WEB_SRCSET = re.compile(r'(\bsrcset\s*=\s*)(["\'])([^"\']*)\2', re.I)
+
+
+def _csp_with_nonce(csp, nonce):
+    """-> (new_csp, inline_ok). Adds a script nonce only when the policy would block our inline shim,
+    and never when 'unsafe-inline' is already allowed (a nonce would switch that off)."""
+    dirs = [x.strip() for x in csp.split(";") if x.strip()]
+    names = [x.split()[0].lower() for x in dirs]
+    key = "script-src" if "script-src" in names else ("default-src" if "default-src" in names else None)
+    if key is None:
+        return csp, True
+    i = names.index(key)
+    toks = dirs[i].split()[1:]
+    if "'unsafe-inline'" in toks and not any(t.startswith(("'nonce-", "'sha")) for t in toks):
+        return csp, True
+    toks = [t for t in toks if t != "'none'"] + [f"'nonce-{nonce}'"]
+    if key == "default-src":                                   # add an explicit script-src, keep default-src for the rest
+        dirs.append("script-src " + " ".join(toks))
+    else:
+        dirs[i] = "script-src " + " ".join(toks)
+    return "; ".join(dirs), False
+
+
+def _web_shim(dep_id, nonce=None):
+    n = f' nonce="{nonce}"' if nonce else ""
+    return ('<script' + n + '>(function(){var P="/b/' + str(dep_id) + '";'
+            'function f(u){u=String(u);return(u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf(P+"/")!==0&&u!==P)?P+u:u}'
+            'var F=window.fetch;if(F)window.fetch=function(i,o){if(typeof i==="string"||i instanceof URL){i=f(i)}'
+            'else if(window.Request&&i instanceof Request){try{var u=new URL(i.url);if(u.origin===location.origin&&'
+            'u.pathname.indexOf(P+"/")!==0&&u.pathname!==P){i=new Request(P+u.pathname+u.search,i)}}catch(e){}}return F.call(this,i,o)};'
+            'var X=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=f(u);return X.apply(this,arguments)};'
+            'if(window.EventSource){var E=window.EventSource;window.EventSource=function(u,o){return new E(f(u),o)};window.EventSource.prototype=E.prototype}'
+            'if(navigator.sendBeacon){var B=navigator.sendBeacon;navigator.sendBeacon=function(u,d){return B.call(navigator,f(u),d)}}'
+            '["pushState","replaceState"].forEach(function(k){var H=history[k];history[k]=function(s,t,u){return H.call(this,s,t,u==null?u:f(u))}});'
+            'document.addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[href]");'
+            'if(!a||e.defaultPrevented||e.button||e.metaKey||e.ctrlKey||e.shiftKey)return;var h=a.getAttribute("href");'
+            'if(h&&f(h)!==h&&!a.target){e.preventDefault();location.href=f(h)}},true);'
+            'document.addEventListener("submit",function(e){var fm=e.target;if(fm&&fm.getAttribute){var a=fm.getAttribute("action");'
+            'if(a&&f(a)!==a)fm.setAttribute("action",f(a))}},true)})();</script>')
+
+
+def _web_rewrite(dep_id, ctype, data, headers):
+    """Make a Node/Python web app work under /b/<id>/ : prefix root-absolute links, inject the runtime shim.
+    -> (data, headers) ; headers is a list of (k, v) and may be changed (CSP)."""
+    ct = (ctype or "").lower()
+    if not (ct.startswith("text/html") or ct.startswith("text/css")):
+        return data, headers
+    try:
+        t = data.decode("utf-8")
+    except Exception:
+        return data, headers
+    pfx = f"/b/{dep_id}"
+    attr = re.compile(r'(\b(?:src|href|action|poster|data-src)\s*=\s*)(["\'])/(?!/|b/%d/)' % dep_id, re.I)
+    cssu = re.compile(r'(url\(\s*)(["\']?)/(?!/|b/%d/)' % dep_id, re.I)
+    t = cssu.sub(lambda m: m.group(1) + m.group(2) + pfx + "/", t)
+    if ct.startswith("text/css"):
+        return t.encode("utf-8"), headers
+    t = attr.sub(lambda m: m.group(1) + m.group(2) + pfx + "/", t)
+
+    def _ss(m):
+        parts = [x.strip() for x in m.group(3).split(",")]
+        return m.group(1) + m.group(2) + ", ".join((pfx + x) if x.startswith("/") and not x.startswith(("//", pfx + "/")) else x for x in parts) + m.group(2)
+    t = _WEB_SRCSET.sub(_ss, t)
+    nonce, new_headers = None, []
+    for k, v in headers:
+        if k.lower() == "content-security-policy":
+            nonce = nonce or base64.b64encode(os.urandom(12)).decode()
+            v, _ok = _csp_with_nonce(v, nonce)
+        new_headers.append((k, v))
+    shim = _web_shim(dep_id, nonce)
+    m = re.search(r"<head[^>]*>", t, re.I)
+    t = (t[:m.end()] + shim + t[m.end():]) if m else (shim + t)
+    return t.encode("utf-8"), new_headers
 
 
 def site_install_server(deploy_folder):
@@ -22675,7 +22900,7 @@ def _site_deploy_hook(temp_file, deploy_folder, update_logs):
 def site_link_block(dep_id):
     """-> (text, url) for a website deployment, ('', None) for a normal bot."""
     try:
-        if not site_is(dep_id):
+        if not (site_is(dep_id) or web_is(dep_id)):
             return "", None
         url = public_url_for(dep_id)
     except Exception:
@@ -22733,6 +22958,22 @@ def _p2_r_site(callback, data, uid, chat_id, mid):
         edit_message(chat_id, mid, "❌ Not found", _fp_kb([_fp_btn("🔙 Back", "my_deployments")]))
         return True
     back = _fp_kb([_fp_btn("🔙 Tools", f"fp_tools_{dep_id}")])
+    if web_is(dep_id):
+        if m.group(1):
+            set_user_step(uid, 'fp_restore', edit_dep=dep_id)
+            edit_message(chat_id, mid, "📤 Send the updated project as a `.zip`. Its files overwrite the current ones "
+                         "(a rollback point is saved first). Then restart the app. If you changed `package.json` or "
+                         "`requirements.txt`, redeploy to install new packages.",
+                         _fp_kb([_fp_btn("❌ Cancel", f"p2_site_{dep_id}")]))
+            return True
+        url = public_url_for(dep_id)
+        edit_message(chat_id, mid, f"*🌐 WEB APP — #{dep_id}* (`{web_mode_of(d)}`)\n\n"
+                     + (f"URL: {url}\n\n" if url else "⚠️ The host has no public URL configured yet.\n\n")
+                     + "Runs your server code. Links and `fetch('/…')` calls are adjusted to work under the site's "
+                       "`/b/<id>/` address.",
+                     _fp_kb([_fp_btn("📤 Update (zip)", f"p2_siteup_{dep_id}"), _fp_btn("📜 Logs", f"fp_logs_{dep_id}")],
+                            [_fp_btn("🔄 Restart", f"restart_deploy_{dep_id}")], [_fp_btn("🔙 Tools", f"fp_tools_{dep_id}")]))
+        return True
     if not site_is(dep_id):
         edit_message(chat_id, mid, "🌐 This deployment is a bot, not a website.", back)
         return True
@@ -22764,9 +23005,9 @@ def _site_text(t):
     """Inside the Host-Website flow, the shared plan screens ask for a .zip instead of a bot file."""
     if not getattr(_site_tl, "on", False) or not isinstance(t, str):
         return t
-    t = re.sub(r"📤 \*Send your[^\n]*\*", "📤 *Send your website as a `.zip`* (with `index.html` at the top)", t)
+    t = re.sub(r"📤 \*Send your[^\n]*\*", "📤 *Send your website as a `.zip`* (static site, Node.js or Python project)", t)
     t = re.sub(r"After sending the file, send:\n(?:• [^\n]*\n?)+",
-               "Then tap *DEPLOY NOW* — no requirements or environment variables needed.\n", t)
+               "Then add environment variables if your app needs them and tap *DEPLOY NOW*.\n", t)
     t = re.sub(r"\n*\*Note:\* All environment variables[^\n]*", "", t)
     return "🌐 *HOST WEBSITE*\n\n" + t
 
@@ -22793,11 +23034,13 @@ def _p2_r_web(callback, data, uid, chat_id, mid):
     if data == "p2_web":
         edit_message(chat_id, mid,
                      "*🌐 HOST A WEBSITE*\n\n"
-                     "Publish a static website — HTML, CSS, JavaScript, images — and get a public link.\n\n"
-                     "• 📦 *Upload a .zip* — `index.html` at the top of the zip\n"
-                     "• 🐙 *From GitHub* — a repo with an `index.html` (also in `dist/`, `build/`, `public/`, `docs/`); "
-                     "it can auto-update on every push\n\n"
-                     "Same plans as bots: free (24h), monthly, yearly. Static only — no PHP or server code.",
+                     "Publish a website and get a public link:\n\n"
+                     "• *Static site* — HTML, CSS, JavaScript, images (`index.html`)\n"
+                     "• *Node.js app* — `package.json` with a `start` script (Express etc.)\n"
+                     "• *Python app* — `app.py` / `main.py` (Flask, FastAPI, aiohttp…)\n\n"
+                     "• 📦 *Upload a .zip* of the project\n"
+                     "• 🐙 *From GitHub* — static repos can auto-update on every push\n\n"
+                     "Same plans as bots: free (24h), monthly, yearly. No PHP.",
                      {"inline_keyboard": [
                          [{"text": "📦 Upload a .zip", "callback_data": "p2_webzip"}],
                          [{"text": "🐙 Deploy from GitHub", "callback_data": "p2_webgh"}],
@@ -22808,12 +23051,13 @@ def _p2_r_web(callback, data, uid, chat_id, mid):
         edit_message(chat_id, mid, "*🌐 HOST WEBSITE*\n\nChoose your plan:", _site_plan_menu(uid))
         return True
     if data == "p2_webgh":
+        kv_set(f"webintent_{uid}", time.time())          # the shared GitHub flow then publishes web apps publicly
         set_user_step(uid, 'awaiting_github_url')
         edit_message(chat_id, mid,
                      "*🌐 HOST WEBSITE — FROM GITHUB*\n\n"
                      "Send the repository URL of your site:\n\n"
                      "`https://github.com/owner/repo`\n`owner/repo`\n`owner/repo@branch`\n\n"
-                     "The repo needs an `index.html` (root, or in `dist/`, `build/`, `public/`, `docs/`). "
+                     "Static site (`index.html`), Node.js app (`package.json` + start script) or Python app. "
                      "Nothing is built on the server — commit the built site.\n"
                      "Public and private repos work (private ones ask for a token).",
                      {"inline_keyboard": [home]})
