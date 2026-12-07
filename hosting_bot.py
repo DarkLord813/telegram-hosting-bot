@@ -7553,6 +7553,242 @@ def find_main_file(folder: Path) -> list[Path]:
     return found
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Website dependency inspection (Node.js / Python web apps)
+# Scans the WHOLE project (not just the entry file) for imports that no
+# manifest declares, and installs them. Nothing here ever raises.
+# ═══════════════════════════════════════════════════════════════════════
+_DEP_SKIP_DIRS = {"node_modules", "venv", ".venv", "env", "__pycache__", ".git", ".idea", ".vscode",
+                  "packages", "site-packages", "dist", "build", ".next", ".cache", "coverage"}
+_DEP_NODE_CLIENT_DIRS = {"public", "static", "assets", "www", "client", "vendor", "test", "tests", "__tests__"}
+_DEP_NODE_BUILTINS = {
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto",
+    "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https",
+    "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode", "querystring",
+    "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls", "trace_events", "tty",
+    "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib", "test", "sea", "sqlite"}
+_DEP_NODE_RE = re.compile(
+    r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s+|\bimport\s+)(['"])([^'"\n]{1,214})\1""")
+_DEP_NODE_NAME = re.compile(r"^(?:@[a-z0-9][\w.\-]*/)?[a-z0-9][\w.\-]*$")
+_DEP_MAX_FILES = 600
+_DEP_MAX_BYTES = 1_500_000
+_DEP_MAX_INSTALL = 30
+
+
+def _dep_walk(folder, exts, skip_extra=()):
+    folder = Path(folder)
+    out = []
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if d not in _DEP_SKIP_DIRS and d not in skip_extra
+                   and not d.startswith("__MACOSX")]
+        for fn in files:
+            if fn.lower().endswith(exts) and not fn.lower().endswith((".min.js", ".d.ts")):
+                out.append(Path(root) / fn)
+                if len(out) >= _DEP_MAX_FILES:
+                    return out
+    return out
+
+
+def _dep_read(p):
+    try:
+        if p.stat().st_size > _DEP_MAX_BYTES:
+            return ""
+        return p.read_text(errors="ignore")
+    except Exception:
+        return ""
+
+
+def _dep_norm(name):
+    return re.sub(r"[-_.]+", "-", str(name).strip().lower())
+
+
+def scan_python_project_imports(folder):
+    """-> sorted list of third-party top-level module names imported anywhere in the project."""
+    import ast
+    folder = Path(folder)
+    files = _dep_walk(folder, (".py",))
+    local = set()
+    for p in files:
+        local.add(p.stem.lower())
+    for root, dirs, _f in os.walk(folder):
+        dirs[:] = [d for d in dirs if d not in _DEP_SKIP_DIRS]
+        for d in dirs:
+            local.add(d.lower())
+    found = set()
+    for p in files:
+        src = _dep_read(p)
+        if not src:
+            continue
+        mods = set()
+        try:
+            for node in ast.walk(ast.parse(src)):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        mods.add(a.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    mods.add(node.module.split(".")[0])
+        except Exception:
+            for m in re.finditer(r"^\s*(?:from|import)\s+([A-Za-z_]\w*)", src, re.M):
+                mods.add(m.group(1))
+        for m in mods:
+            lm = m.lower()
+            if (not m or lm in _STDLIB_LOWER or lm in local or lm == "__future__"
+                    or not re.match(r"^[A-Za-z_]\w*$", m)):
+                continue
+            found.add(m)
+    return sorted(found)
+
+
+def _dep_py_declared(folder):
+    names = set()
+    for fn in ("requirements.txt", "requirements-prod.txt", "requirements.prod.txt"):
+        f = Path(folder) / fn
+        if f.exists():
+            for ln in _dep_read(f).splitlines():
+                ln = ln.strip()
+                if ln and not ln.startswith(("#", "-")):
+                    names.add(_dep_norm(re.split(r"[=<>!~\[\s;@]", ln, 1)[0]))
+    pp = Path(folder) / "pyproject.toml"
+    if pp.exists():
+        for m in re.finditer(r'["\']([A-Za-z0-9_.\-]+)\s*(?:[=<>!~\[;@ ][^"\']*)?["\']', _dep_read(pp)):
+            names.add(_dep_norm(m.group(1)))
+    return names
+
+
+def inspect_python_web_deps(folder, update_logs, already=()):
+    """Install third-party imports found anywhere in a Python web project that nothing declared."""
+    folder = Path(folder)
+    mods = scan_python_project_imports(folder)
+    update_logs(f"🔎 Inspected {len(_dep_walk(folder, ('.py',)))} Python file(s): "
+                f"{len(mods)} third-party import(s) found")
+    if not mods:
+        return []
+    declared = _dep_py_declared(folder) | {_dep_norm(a) for a in already}
+    pk = folder / "packages"
+    present = set()
+    if pk.exists():
+        for e in pk.iterdir():
+            present.add(_dep_norm(e.name.split("-")[0].replace(".dist", "")))
+            present.add(_dep_norm(e.name.replace(".py", "")))
+    reqs = []
+    for mod in mods:
+        mapped = UniversalDependencyInstaller.scan_imports(f"import {mod}\n", lambda m: None, local_dir=folder)
+        for r in mapped:
+            base = _dep_norm(re.split(r"[=<>!~\[\s]", str(r).strip(), 1)[0])
+            if base in declared or _dep_norm(mod) in declared or _dep_norm(mod) in present or base in present:
+                continue
+            if r not in reqs:
+                reqs.append(r)
+    if not reqs:
+        update_logs("✅ Every Python import is already covered by your requirements")
+        return []
+    reqs = reqs[:_DEP_MAX_INSTALL]
+    update_logs(f"📦 Not declared anywhere, installing {len(reqs)}: {', '.join(reqs)}")
+    pk.mkdir(exist_ok=True)
+    tmp = folder / "_web_inspect_reqs.txt"
+    tmp.write_text("\n".join(reqs))
+    try:
+        install_dependencies_enhanced(tmp, update_logs, pk)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return reqs
+
+
+def scan_node_project_imports(folder):
+    """-> (sorted third-party package names, uses_esm, uses_cjs)."""
+    folder = Path(folder)
+    files = _dep_walk(folder, (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"), skip_extra=_DEP_NODE_CLIENT_DIRS)
+    pkgs, esm, cjs = set(), False, False
+    for p in files:
+        src = _dep_read(p)
+        if not src:
+            continue
+        src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+        src = re.sub(r"(?m)^\s*//.*$", "", src)
+        if re.search(r"(?m)^\s*import\s[^;\n]*from\s+['\"]|^\s*import\s+['\"]|^\s*export\s.*from\s+['\"]", src):
+            esm = True
+        if re.search(r"\brequire\s*\(", src):
+            cjs = True
+        for m in _DEP_NODE_RE.finditer(src):
+            spec = m.group(2).strip()
+            if spec.startswith((".", "/", "#", "~", "@/")) or "://" in spec or spec.startswith("node:"):
+                continue
+            parts = spec.split("/")
+            name = "/".join(parts[:2]) if spec.startswith("@") else parts[0]
+            if (name in _DEP_NODE_BUILTINS or name.startswith("@types/")
+                    or not _DEP_NODE_NAME.match(name)):
+                continue
+            pkgs.add(name)
+    return sorted(pkgs), esm, cjs
+
+
+def inspect_node_web_deps(folder, entry, update_logs):
+    """Find packages the code imports that package.json (or node_modules) lacks, create package.json
+    when the project has none, and install what is missing."""
+    folder = Path(folder)
+    pj = folder / "package.json"
+    data, created = {}, False
+    if pj.exists():
+        try:
+            data = json.loads(pj.read_text(errors="ignore")) or {}
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            update_logs("⚠️ package.json is not valid JSON — leaving it untouched")
+            return []
+    pkgs, esm, cjs = scan_node_project_imports(folder)
+    update_logs(f"🔎 Inspected the Node.js sources: {len(pkgs)} package import(s) found")
+    if not pj.exists():
+        try:
+            rel = str(Path(entry).relative_to(folder)).replace("\\", "/")
+        except Exception:
+            rel = "index.js"
+        data = {"name": re.sub(r"[^a-z0-9._-]+", "-", folder.name.lower()).strip("-.") or "web-app",
+                "version": "1.0.0", "private": True, "main": rel, "scripts": {"start": f"node {rel}"}}
+        if esm and not cjs and rel.endswith(".js"):
+            data["type"] = "module"
+        pj.write_text(json.dumps(data, indent=2))
+        created = True
+        update_logs("📄 No package.json found — created one" + (" (ES modules)" if data.get("type") else ""))
+    declared = set()
+    for k in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        if isinstance(data.get(k), dict):
+            declared |= set(data[k].keys())
+    own = str(data.get("name", ""))
+    missing = [p for p in pkgs if p not in declared and p != own
+               and not (folder / "node_modules" / p / "package.json").exists()]
+    if not missing:
+        update_logs("✅ Every Node.js import is already declared or installed")
+        return []
+    missing = missing[:_DEP_MAX_INSTALL]
+    if not _cmd_exists("npm"):
+        update_logs(f"⚠️ npm not available — cannot install: {', '.join(missing)}")
+        return []
+    update_logs(f"📦 Not in package.json, installing {len(missing)}: {', '.join(missing)}")
+    cmd = ["npm", "install", "--no-audit", "--no-fund", "--save"]
+    ok, out = _run(cmd + missing, cwd=str(folder), timeout=300)
+    done = list(missing) if ok else []
+    if not ok:
+        for p in missing:                 # one bad name must not block the rest
+            ok1, out1 = _run(cmd + [p], cwd=str(folder), timeout=240)
+            if ok1:
+                done.append(p)
+            else:
+                update_logs(f"   ⚠️ could not install {p} — {out1[-120:]}")
+    if done:
+        update_logs(f"✅ Installed and added to package.json: {', '.join(done)}")
+    return done
+
+
+def inspect_web_dependencies(folder, entry, is_node, update_logs, already=()):
+    try:
+        return (inspect_node_web_deps(folder, entry, update_logs) if is_node
+                else inspect_python_web_deps(folder, update_logs, already))
+    except Exception as e:
+        update_logs(f"⚠️ Dependency inspection error: {e}")
+        return []
+
+
 def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
                        env_vars_dict, plan, duration,
                        cost_coins, cost_stars, payment_method,
@@ -7812,6 +8048,12 @@ def deploy_from_github(chat_id, user_id, owner, repo, branch, token,
                 _install_npm(deploy_folder, update_logs)
             except Exception as _ne:
                 update_logs(f"⚠️ npm install error: {_ne}")
+
+        # ── Website apps: inspect the whole project for undeclared dependencies ──
+        if (env_vars_dict or {}).get('WEB_MODE') in ('node', 'python'):
+            update_logs("🔎 Inspecting the project for dependencies that need installing...")
+            inspect_web_dependencies(deploy_folder, dest_script, _gh_is_node, update_logs,
+                                     already=_installed_from_manifests or [])
 
         file_size = dest_script.stat().st_size
 
