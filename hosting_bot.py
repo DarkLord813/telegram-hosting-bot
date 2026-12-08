@@ -23562,39 +23562,63 @@ def start_health_server():
         print(f"⚠️ Health server: {e}")
 
 
+def _self_ping_urls():
+    """Public URL(s) first (only traffic that comes in through the host's load balancer counts as
+    activity), localhost last."""
+    port = int(os.environ.get("PORT", 8080))
+    urls = []
+    for u in (os.environ.get("RENDER_EXTERNAL_URL"), os.environ.get("PUBLIC_BASE_URL"),
+              kv_get("public_url") if 'kv_get' in globals() else None):
+        if u and str(u).startswith("http") and str(u).rstrip("/") + "/" not in urls:
+            urls.append(str(u).rstrip("/") + "/")
+    h = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")
+    if h and f"https://{h}/" not in urls:
+        urls.append(f"https://{h}/")
+    return urls, f"http://localhost:{port}/"
+
+
 def _self_ping_thread():
     """
-    Pings the bot's own health endpoint every 10 minutes so cloud platforms
-    (Render free tier, Heroku eco dynos, Fly.io, etc.) never spin the service
-    down for inactivity.  Without this, the host dies after ~15 min of silence
-    and takes every hosted subprocess with it.
+    Keeps the service awake on hosts that sleep an idle service (Render free ≈ 15 min).
+    The ping MUST go to the PUBLIC url: a localhost request never reaches the load balancer, so
+    the host still sees the service as idle. Pings every 4 min (a single failed ping no longer
+    leaves a >15 min gap), retries a failed public ping quickly, and logs loudly when no public
+    URL is known.
     """
-    port = int(os.environ.get("PORT", 8080))
-
-    # Try RENDER_EXTERNAL_HOSTNAME first (works even behind the load-balancer),
-    # fall back to localhost for other platforms.
-    ext_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")
-    if ext_host:
-        urls = [f"https://{ext_host}/", f"http://localhost:{port}/"]
-    else:
-        urls = [f"http://localhost:{port}/"]
-
-    # Give the health server 20 s to start before the first ping
     sleep(20)
-    print(f"✅ Self-ping keep-alive started (every 10 min) → {urls[0]}")
-
+    warned = False
+    ok_n = fail_n = 0
     while True:
+        urls, local = _self_ping_urls()
+        if not urls and not warned:
+            print("⚠️ Keep-alive: no public URL known (set RENDER_EXTERNAL_URL or PUBLIC_BASE_URL) — "
+                  "a localhost ping does NOT keep Render awake")
+            warned = True
+        public_ok = False
         for url in urls:
-            try:
-                req = urllib.request.Request(url,
-                    headers={"User-Agent": "BotHosting-KeepAlive/2.0"})
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    _ = r.read()
-                print(f"🏓 Keep-alive ping OK ({url})")
-                break                 # first successful URL is enough
-            except Exception as e:
-                print(f"⚠️  Keep-alive ping failed ({url}): {e}")
-        sleep(600)   # 10 minutes
+            for attempt in range(3):
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "BotHosting-KeepAlive/3.0"})
+                    with urllib.request.urlopen(req, timeout=20) as r:
+                        r.read()
+                    public_ok = True
+                    break
+                except Exception as e:
+                    print(f"⚠️ Keep-alive public ping failed ({url}) try {attempt+1}/3: {e}")
+                    sleep(5)
+            if public_ok:
+                break
+        try:                                   # local check is only a self-test of the health server
+            urllib.request.urlopen(local, timeout=10).read()
+        except Exception as e:
+            print(f"⚠️ Health server not answering on localhost: {e}")
+        if public_ok:
+            ok_n += 1
+            if ok_n == 1 or ok_n % 15 == 0:
+                print(f"🏓 Keep-alive OK via public URL (#{ok_n})")
+        else:
+            fail_n += 1
+        sleep(240)
 
 
 def _hosted_bot_watchdog():
