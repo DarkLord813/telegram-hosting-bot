@@ -4282,9 +4282,12 @@ def http_get(url, params=None):
         with urllib.request.urlopen(url, timeout=socket_timeout) as response:
             return json.loads(response.read().decode('utf-8'))
     except Exception as e:
+        global _LAST_HTTP_ERR
+        _LAST_HTTP_ERR = str(e)
         print(f"HTTP error: {e}")
         return None
 
+_LAST_HTTP_ERR = ""
 _FILENAME_PREFIX_RE = re.compile(r'^\d{8}_\d{6}_temp_\d+_')
 
 def display_filename(system_filename: str) -> str:
@@ -23917,11 +23920,31 @@ def main():
     print("✅ Bot running! Press Ctrl+C to stop")
     print("=" * 70)
     
+    # A webhook (or another poller) on this token makes getUpdates fail with 409 and the bot looks dead.
+    try:
+        http_get(f"{TELEGRAM_API}/deleteWebhook", {"drop_pending_updates": "false"})
+    except Exception:
+        pass
+    _poll_fails = 0
+    _poll_last_ok = time.time()
     while True:
         try:
             params = {"offset": LAST_UPDATE_ID + 1, "timeout": 30}
             data = http_get(f"{TELEGRAM_API}/getUpdates", params)
-            
+            if not (data and data.get('ok')):
+                _poll_fails += 1
+                if "409" in (_LAST_HTTP_ERR or "") and _poll_fails % 5 == 1:
+                    print("🚨 Telegram says 409 Conflict: ANOTHER copy of this bot (old Render instance, a local run, "
+                          "a second service or a webhook) is using the same BOT_TOKEN. Stop the other one.")
+                elif _poll_fails % 10 == 0:
+                    print(f"🚨 getUpdates has failed {_poll_fails} times in a row ({_LAST_HTTP_ERR})")
+                sleep(min(30, 1 + _poll_fails * 2))      # back off instead of hammering Telegram
+                continue
+            if _poll_fails:
+                print(f"✅ getUpdates recovered after {_poll_fails} failure(s)")
+            _poll_fails = 0
+            _poll_last_ok = time.time()
+
             if data and data.get('ok'):
                 for update in data['result']:
                     LAST_UPDATE_ID = update['update_id']
