@@ -4015,9 +4015,10 @@ def resume_paused_deployments(user_id):
             
             if dest_script.exists():
                 env_vars = json.loads(env_vars_json) if env_vars_json else {}
-                env = {k: v for k, v in os.environ.items() if k not in _HOST_SECRET_KEYS}
+                env = scrubbed_host_env()
                 for k, v in env_vars.items():
                     env[k] = v
+                env = guard_env(env, deploy_folder)
                 
                 launcher_script = deploy_folder / "run.py"
                 log_file_path = deploy_folder / "output.log"
@@ -4034,25 +4035,17 @@ def resume_paused_deployments(user_id):
                         os.chown(log_file_path, _uid, _uid)
                 except Exception:
                     pass
+                _target = [sys.executable, str(launcher_script if launcher_script.exists() else dest_script)]
                 with open(log_file_path, "a") as log_f:
-                    if launcher_script.exists():
-                        proc = subprocess.Popen(
-                            [sys.executable, str(launcher_script)],
-                            cwd=str(deploy_folder),
-                            env=env,
-                            stdout=log_f,
-                            stderr=subprocess.STDOUT,
-                            preexec_fn=_pre
-                        )
-                    else:
-                        proc = subprocess.Popen(
-                            [sys.executable, str(dest_script)],
-                            cwd=str(deploy_folder),
-                            env=env,
-                            stdout=log_f,
-                            stderr=subprocess.STDOUT,
-                            preexec_fn=_pre
-                        )
+                    try:
+                        proc = subprocess.Popen(_target, cwd=str(deploy_folder), env=env, stdout=log_f,
+                                                stderr=subprocess.STDOUT, preexec_fn=_pre)
+                    except Exception as _pe:
+                        if _pre is None:
+                            raise
+                        print(f"⚠️ Per-user isolation failed for #{dep_id} ({_pe}) — starting it the default way")
+                        proc = subprocess.Popen(_target, cwd=str(deploy_folder), env=env, stdout=log_f,
+                                                stderr=subprocess.STDOUT, preexec_fn=_fp_preexec)
                 
                 c.execute('''UPDATE deployments SET status = 'active', is_paused = 0, proc_pid = ? 
                              WHERE deployment_id = ?''', (proc.pid, dep_id))  # FIX: store proc.pid not proc
@@ -12041,19 +12034,42 @@ def admin_dashboard_text():
         return int(sub[0]) + int(dep[0]), int(sub[1]) + int(dep[1]), int(sub[2]) + int(dep[2])
 
     r1, r7, r30 = revenue(d1), revenue(d7), revenue(d30)
-    line = lambda label, r: f"{label}: `{r[0]}⭐` · `{r[1]}🪙` · {r[2]} sale(s)"
+
+    def _bar(pct, n=10):
+        pct = max(0.0, min(100.0, float(pct or 0)))
+        f = int(round(pct / 100 * n))
+        return "▰" * f + "▱" * (n - f)
+
+    def _pct(a, b):
+        return (a / b * 100) if b else 0.0
+
+    run_pct = _pct(bots_active, bots_total)
+    ram_pct = _pct(used_mb, pool_mb)
+    sold_pct = _pct(sold_mb, sellable)
+    health = "🟢 Operational" if (bots_total == 0 or run_pct >= 70) else ("🟡 Degraded" if run_pct >= 40 else "🔴 Attention")
+    rev = lambda label, r: f"`{label:<8}` ⭐ `{r[0]:>5}`  🪙 `{r[1]:>6}`  🧾 `{r[2]}`"
     return (
-        "*📊 DASHBOARD*\n━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"*👥 Users*\nTotal `{users_total}` · New 24h `{new_24h}` · 7d `{new_7d}`\n"
-        f"Active 24h `{active_24h}` · ⭐ Plan holders `{premium_n}` · 🚫 Banned `{banned_n}`\n"
-        f"🛠 Maintenance: `{'ON' if maintenance_on() else 'off'}` · 🛡 Isolation: `{isolation_status()}`\n"
-        f"🌐 Translation: `{translation_status()}`\n\n"
-        f"*🤖 Bots*\nRunning `{bots_active}` of `{bots_total}` · ⏰ Expiring ≤72h `{expiring}`\n\n"
-        f"*🧮 RAM pool*\nTotal `{format_resource(pool_mb)}` · In use now `{format_resource(used_mb)}`\n"
-        f"Sold as plans `{format_resource(sold_mb)}` ({sold_users} user(s)) of `{format_resource(sellable)}` sellable\n"
-        f"Still unallocated `{format_resource(unalloc)}`\n"
-        f"Shared by free users `{format_resource(shared)}` ({sharers} sharer(s))\n\n"
-        f"*💰 Revenue*\n{line('Today', r1)}\n{line('7 days', r7)}\n{line('30 days', r30)}"
+        f"*📊 CONTROL CENTER*   {health}\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "*👥 AUDIENCE*\n"
+        f"Total users  `{users_total}`\n"
+        f"New  24h `{new_24h}` · 7d `{new_7d}`\n"
+        f"Active 24h  `{active_24h}`\n"
+        f"Plan holders `{premium_n}` · Banned `{banned_n}`\n\n"
+        "*🤖 FLEET*\n"
+        f"`{_bar(run_pct)}` `{run_pct:.0f}%`\n"
+        f"Running `{bots_active}` of `{bots_total}`\n"
+        f"Expiring within 72h `{expiring}`\n\n"
+        "*🧮 CAPACITY*\n"
+        f"Memory in use\n`{_bar(ram_pct)}` `{ram_pct:.0f}%` · `{format_resource(used_mb)}` / `{format_resource(pool_mb)}`\n"
+        f"Sold as plans\n`{_bar(sold_pct)}` `{sold_pct:.0f}%` · `{format_resource(sold_mb)}` of `{format_resource(sellable)}` ({sold_users} user(s))\n"
+        f"Unallocated `{format_resource(unalloc)}` · Free-user pool `{format_resource(shared)}` ({sharers})\n\n"
+        "*💰 REVENUE*\n"
+        f"{rev('Today', r1)}\n{rev('7 days', r7)}\n{rev('30 days', r30)}\n\n"
+        "*🛡 PLATFORM*\n"
+        f"Maintenance `{'ON' if maintenance_on() else 'off'}`\n"
+        f"Isolation `{isolation_status()}`\n"
+        f"Translation `{translation_status()}`"
     )
 
 
@@ -15000,6 +15016,27 @@ _HOST_SECRET_KEYS = ('BOT_TOKEN', 'TELEGRAM_TOKEN', 'TELEGRAM_BOT_TOKEN', 'TOKEN
                      'GITHUB_REPO_OWNER', 'GITHUB_REPO_NAME', 'GITHUB_BACKUP_BRANCH', 'GITHUB_BACKUP_PATH',
                      'GITHUB_FILES_REPO_NAME', 'DATABASE_URL', 'DATABASE_FILE', 'ADMIN_IDS', 'REQUIRED_CHANNEL',
                      'CHANNEL_LINK', 'PUBLIC_BASE_URL')
+_SECRET_NAME_RE = re.compile(r'(TOKEN|SECRET|PASSW|PASSWD|PWD\b|CREDENTIAL|PRIVATE|API_?KEY|ACCESS_?KEY|_KEY$|^KEY$|AUTH|'
+                             r'COOKIE|SESSION_?ID|DATABASE|DB_|ADMIN|REDEEM|GIFT|WEBHOOK|GITHUB|GITLAB|RENDER_|PAYMENT|STRIPE|'
+                             r'PAYSTACK|FLUTTERWAVE|SMTP|MAIL_|DSN|CONN(ECTION)?_?STR)', re.I)
+_ENV_KEEP = {'PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'PWD', 'TMPDIR', 'PORT', 'USER', 'LOGNAME', 'SHELL', 'TERM'}
+
+
+def scrubbed_host_env(base=None):
+    """A copy of the host's environment with everything secret-looking removed. Hosted code must never see the
+    platform's tokens, database location, admin ids, payment keys or any other credential — matched both by
+    exact name (_HOST_SECRET_KEYS) and by name pattern, so a variable added tomorrow is covered too."""
+    out = {}
+    for k, v in (base if base is not None else os.environ).items():
+        if k in _ENV_KEEP:
+            out[k] = v
+        elif k in _HOST_SECRET_KEYS or _SECRET_NAME_RE.search(k):
+            continue
+        else:
+            out[k] = v
+    return out
+
+
 _UID_BASE = 200000
 _uid_state = {"ok": None}
 
@@ -15146,8 +15183,53 @@ def _fp_preexec(compress=False):
 
 
 # ---- "Ultra compress": lowest RAM / CPU footprint for a hosted bot --------------------------------------
-_SITE_CODE = '''# Loaded automatically by every Python process of a compressed bot (via PYTHONPATH).
+_SITE_CODE = '''# Loaded automatically by every hosted Python process (via PYTHONPATH).
 import os
+# ---- isolation guard: a hosted bot may not touch the platform or another bot, however the path is built ----
+try:
+    import sys as _s
+    _own = os.path.realpath(os.environ.get("HB_OWN_DIR") or "") if os.environ.get("HB_OWN_DIR") else ""
+    _deny = [os.path.realpath(d) for d in os.environ.get("HB_DENY", "").split(os.pathsep) if d]
+    _me = str(os.getpid())
+    def _hb_bad(p):
+        try:
+            if isinstance(p, int):
+                return False
+            rp = os.path.realpath(os.fsdecode(p))
+        except Exception:
+            return False
+        if rp.startswith("/proc/"):
+            seg = rp.split("/")[2:3]
+            if seg and seg[0].isdigit() and seg[0] != _me:
+                return True
+            return False
+        if _own and (rp == _own or rp.startswith(_own + os.sep)):
+            return False
+        for d in _deny:
+            if rp == d or rp.startswith(d + os.sep):
+                return True
+        return False
+    def _hb_hook(event, args):
+        try:
+            if event in ("open", "os.listdir", "os.scandir", "os.rename", "os.remove", "os.rmdir", "os.mkdir",
+                         "os.chdir", "os.truncate", "os.utime", "os.chmod", "os.link", "os.symlink", "shutil.copyfile",
+                         "shutil.copymode", "shutil.copytree", "shutil.rmtree", "shutil.move", "sqlite3.connect",
+                         "os.readlink", "os.stat", "os.lstat"):
+                if event in ("os.rename", "os.link", "os.symlink", "shutil.copyfile", "shutil.move", "shutil.copymode"):
+                    cands = args[:2]
+                else:
+                    cands = args[:1]
+                for c in cands:
+                    if _hb_bad(c):
+                        raise PermissionError("blocked: hosted bots may not access the platform or other bots")
+        except PermissionError:
+            raise
+        except Exception:
+            pass
+    if _deny:
+        _s.addaudithook(_hb_hook)
+except Exception:
+    pass
 if os.environ.get("HB_COMPRESS") == "1":
     try:
         import sys, gc, threading, time
@@ -15190,6 +15272,62 @@ def _site_dir():
     except Exception as e:
         print(f"⚠️ site dir: {e}")
     return str(d)
+
+
+_NODE_GUARD = r"""// hosted-bot isolation guard (Node.js)
+try {
+  const fs = require('fs'), path = require('path');
+  const own = process.env.HB_OWN_DIR ? (()=>{try{return fs.realpathSync(process.env.HB_OWN_DIR)}catch(e){return process.env.HB_OWN_DIR}})() : '';
+  const deny = (process.env.HB_DENY || '').split(path.delimiter).filter(Boolean).map(d => { try { return fs.realpathSync(d) } catch (e) { return d } });
+  const me = String(process.pid);
+  const real = (p) => { try { return fs.realpathSync.native(p) } catch (e) { try { return path.resolve(p) } catch (e2) { return '' } } };
+  const bad = (p) => {
+    if (p === undefined || p === null || typeof p === 'number') return false;
+    let s; try { s = Buffer.isBuffer(p) ? p.toString() : (p instanceof URL ? p.pathname : String(p)); } catch (e) { return false }
+    const rp = real(s); if (!rp) return false;
+    if (rp.startsWith('/proc/')) { const seg = rp.split('/')[2]; return /^\d+$/.test(seg || '') && seg !== me; }
+    if (own && (rp === own || rp.startsWith(own + path.sep))) return false;
+    return deny.some(d => rp === d || rp.startsWith(d + path.sep));
+  };
+  const deny_err = () => { const e = new Error('EACCES: blocked: hosted bots may not access the platform or other bots'); e.code = 'EACCES'; return e; };
+  const names = ['readFile','readdir','open','opendir','createReadStream','createWriteStream','copyFile','cp','rename','unlink','rm','rmdir',
+                 'writeFile','appendFile','stat','lstat','readlink','access','truncate','chmod','mkdir'];
+  for (const n of names) {
+    const orig = fs[n]; if (typeof orig !== 'function') continue;
+    fs[n] = function (...a) { if (bad(a[0]) || ((n==='copyFile'||n==='cp'||n==='rename') && bad(a[1]))) {
+        const cb = a.find(x => typeof x === 'function'); const e = deny_err();
+        if (cb) return process.nextTick(cb, e); throw e; } return orig.apply(this, a); };
+    const so = fs[n + 'Sync'];
+    if (typeof so === 'function') fs[n + 'Sync'] = function (...a) { if (bad(a[0]) || ((n==='copyFile'||n==='cp'||n==='rename') && bad(a[1]))) throw deny_err(); return so.apply(this, a); };
+    const po = fs.promises && fs.promises[n];
+    if (typeof po === 'function') fs.promises[n] = function (...a) { if (bad(a[0]) || ((n==='copyFile'||n==='cp'||n==='rename') && bad(a[1]))) return Promise.reject(deny_err()); return po.apply(this, a); };
+  }
+} catch (e) {}
+"""
+
+
+def guard_env(env, deploy_folder):
+    """Add the isolation guard (Python audit hook + Node fs wrapper) to a hosted bot's environment."""
+    env = dict(env)
+    try:
+        env["HB_OWN_DIR"] = str(Path(deploy_folder).resolve())
+        deny = [DEPLOYMENTS_DIR, DATABASE_FILE, Path(str(DATABASE_FILE) + "-wal"), Path(str(DATABASE_FILE) + "-shm"),
+                Path(str(DATABASE_FILE) + "-journal"), BASE_DIR / "snapshots", BASE_DIR / "_hb_secrets"]
+        env["HB_DENY"] = os.pathsep.join(str(d) for d in deny)
+        sd = _site_dir()
+        pp = env.get("PYTHONPATH", "")
+        if sd not in pp.split(os.pathsep):
+            env["PYTHONPATH"] = sd + (os.pathsep + pp if pp else "")
+        gj = Path(sd) / "hb_guard.js"
+        if not gj.exists() or gj.read_text() != _NODE_GUARD:
+            gj.write_text(_NODE_GUARD)
+            os.chmod(gj, 0o644)
+        no = env.get("NODE_OPTIONS", "")
+        if "hb_guard.js" not in no:
+            env["NODE_OPTIONS"] = (no + " " if no else "") + f"--require={gj}"
+    except Exception as e:
+        print(f"⚠️ guard env: {e}")
+    return env
 
 
 def compress_env(base_env=None):
@@ -15236,10 +15374,11 @@ def _run_start(start_script, deploy_folder, **kw):
     sandbox that hides the platform's data dir (database, other users' bots) — only this bot's folder is visible."""
     cmd = [str(start_script)]
     comp = compress_on(_dep_id_from_folder(deploy_folder))
+    # hosted code never inherits the platform's secrets (tokens, DB location, admin ids, payment keys …)
+    _env = dict(kw["env"]) if kw.get("env") else scrubbed_host_env()      # a caller-built env is already clean
     if comp:
-        _env = dict(kw.get("env") or os.environ)
         _env.update(compress_env(_env))
-        kw["env"] = _env
+    kw["env"] = guard_env(_env, deploy_folder)
     def _base_pre(_c=comp):
         _fp_preexec(_c)
     uid = _prepare_uid_folder(deploy_folder) if _uid_iso_ok() else None
@@ -15249,9 +15388,18 @@ def _run_start(start_script, deploy_folder, **kw):
         def _pre(_drop=_drop, _c=comp):
             _drop()
             _fp_preexec(_c)
+        _had_pre = "preexec_fn" in kw
         kw.setdefault("preexec_fn", _pre)
         kw.setdefault("cwd", str(deploy_folder))
-        return subprocess.run(cmd, **kw)
+        try:
+            return subprocess.run(cmd, **kw)
+        except Exception as _ue:
+            # Linux user isolation failed at launch time (host doesn't allow switching users, permissions,
+            # read-only fs …). Never leave the customer's bot dead: fall back to the normal launch path
+            # (bubblewrap / resource limits + the runtime guard) and say so in the log.
+            print(f"⚠️ Per-user isolation failed for {deploy_folder} ({_ue}) — falling back to the default launch")
+            if not _had_pre:
+                kw.pop("preexec_fn", None)
     if _bwrap_ok():
         df = str(Path(deploy_folder).resolve())
         cmd = ["bwrap", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
@@ -19461,6 +19609,10 @@ def ma_handle_api(uid, method, path):
             r = _ma_dep_summary(d, uid)
             meta = _q("SELECT plan, start_time FROM deployments WHERE deployment_id = ?", (dep_id,), fetch='one') or (None, None)
             r.update({"plan": meta[0], "started": meta[1], "source": d["source"]})
+            try:
+                r["url"] = site_link_block(dep_id)[1]          # live link for hosted websites / web apps
+            except Exception:
+                r["url"] = None
             r.update({"usage": _ma_series(dep_id), "logs": tail[-MA_TAIL_CHARS:], "can_control": r["status"] in ("active", "missing", "stopped", "crashed", "failed", "error")
                                                                   and (d["owner"] == uid or share_level(dep_id, uid) == "full")})
             return 200, r
@@ -19487,77 +19639,157 @@ def ma_handle_api(uid, method, path):
     return 404, {"error": "not found"}
 
 
-_MA_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+_MA_HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <title>Dashboard</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{--bg:#f6f7f9;--panel:#fff;--line:#e4e7ec;--fg:#101828;--mut:#667085;--acc:#4353ff;--accfg:#fff;--ok:#12a150;--okbg:#e3f6ec;--bad:#d92d20;--badbg:#fde7e5;--warn:#b54708;--warnbg:#fef0c7;--idle:#667085;--idlebg:#eceff3;--term:#0d1117;--termfg:#d0d7de}
-body.dark{--bg:#0b0d12;--panel:#14171f;--line:#262b36;--fg:#eef0f4;--mut:#8b93a3;--acc:#6b79ff;--okbg:#10301f;--badbg:#3a1613;--warnbg:#3a2a0a;--idlebg:#1e2330;--ok:#3ccf7e;--bad:#ff6b5e;--warn:#f5b84a}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
-.top{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;align-items:center;gap:12px}
-.logo{font-weight:800;letter-spacing:-.02em;font-size:16px;display:flex;align-items:center;gap:8px}.logo i{width:22px;height:22px;border-radius:6px;background:var(--acc);display:inline-block}
-.sp{flex:1}.wrap{max-width:980px;margin:0 auto;padding:18px 16px 60px}
-h1{font-size:22px;margin:0;letter-spacing:-.02em}h2{font-size:12px;margin:22px 0 8px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.06em}
-.mut{color:var(--mut);font-size:13px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}.big{font-size:24px;font-weight:700;letter-spacing:-.02em}
-.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:16px 0 10px}
-input.s{flex:1;min-width:140px;padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--fg);font:inherit}
-.chip{border:1px solid var(--line);background:var(--panel);color:var(--mut);border-radius:999px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer}.chip.on{background:var(--acc);color:var(--accfg);border-color:var(--acc)}
-button.b{font:inherit;font-weight:600;border:1px solid var(--line);background:var(--panel);color:var(--fg);border-radius:9px;padding:8px 14px;cursor:pointer}
-button.b.p{background:var(--acc);color:var(--accfg);border-color:var(--acc)}button.b.d{color:var(--bad)}button.b:disabled{opacity:.5;cursor:default}
-.svc{display:flex;align-items:center;gap:12px;padding:14px;border:1px solid var(--line);background:var(--panel);border-radius:12px;margin-bottom:8px;cursor:pointer}
-.svc:hover{border-color:var(--acc)}.svc .nm{font-weight:600;word-break:break-all}.svc .meta{flex:1;min-width:0}
+:root{--bg:#f3f5fa;--panel:#fff;--panel2:#f8f9fc;--line:#e5e8f0;--fg:#0b1220;--mut:#5d687c;--faint:#98a2b3;--acc:#3b5bff;--acc2:#7c3aed;--accfg:#fff;
+--ok:#0f9d58;--okbg:#e4f6ec;--bad:#d92d20;--badbg:#fde8e6;--warn:#b45309;--warnbg:#fef3c7;--idle:#5d687c;--idlebg:#eceff5;--term:#0a0e17;--termfg:#cfd6e4;
+--sh:0 1px 2px rgba(16,24,40,.04),0 4px 14px rgba(16,24,40,.05);--r:16px}
+body.dark{--bg:#070a12;--panel:#0f1420;--panel2:#131a29;--line:#1e2636;--fg:#eef1f7;--mut:#93a0b6;--faint:#5f6b80;--acc:#6b83ff;--acc2:#a78bfa;
+--ok:#34d399;--okbg:#0e2a20;--bad:#ff7b70;--badbg:#341613;--warn:#fbbf24;--warnbg:#33260a;--idle:#93a0b6;--idlebg:#1a2233;--sh:0 1px 2px rgba(0,0,0,.4),0 6px 18px rgba(0,0,0,.35)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;padding-bottom:env(safe-area-inset-bottom)}
+button,input{font:inherit;color:inherit}button{cursor:pointer}:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.top{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 82%,transparent);backdrop-filter:saturate(180%) blur(14px);-webkit-backdrop-filter:saturate(180%) blur(14px);border-bottom:1px solid var(--line)}
+.top .in{max-width:1000px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;gap:10px}
+.logo{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:-.02em;font-size:16px}
+.mark{width:28px;height:28px;border-radius:9px;background:linear-gradient(135deg,var(--acc),var(--acc2));display:grid;place-items:center;box-shadow:0 4px 12px rgba(80,90,255,.35)}
+.mark svg{width:16px;height:16px;stroke:#fff}.sp{flex:1}
+.tier{font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;background:var(--idlebg);color:var(--mut);border:1px solid var(--line)}
+.wrap{max-width:1000px;margin:0 auto;padding:16px 16px 72px}
+.fade{animation:fd .28s ease both}@keyframes fd{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+h1{font-size:22px;margin:0;letter-spacing:-.025em;font-weight:700}h2{font-size:11.5px;margin:24px 2px 10px;color:var(--mut);font-weight:700;text-transform:uppercase;letter-spacing:.08em}
+.mut{color:var(--mut)}.sm{font-size:12.5px}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.between{justify-content:space-between}
+.hero{position:relative;overflow:hidden;border-radius:22px;padding:20px;color:#fff;background:radial-gradient(120% 140% at 0% 0%,#2f4bff 0%,#5b2bf0 55%,#a02bd8 100%);box-shadow:0 14px 34px rgba(70,60,230,.32)}
+.hero:after{content:"";position:absolute;right:-60px;top:-60px;width:220px;height:220px;border-radius:50%;background:rgba(255,255,255,.08)}
+.hero .lab{font-size:12px;opacity:.78;font-weight:600;letter-spacing:.04em;text-transform:uppercase}.hero .num{font-size:30px;font-weight:700;letter-spacing:-.03em}
+.hero .split{display:flex;gap:18px;align-items:center;justify-content:space-between;position:relative;z-index:1}
+.hero .bal{display:flex;gap:22px;margin-top:14px}.hero .bal div{min-width:70px}
+.ring{position:relative;width:104px;height:104px;flex:none}.ring svg{width:100%;height:100%;transform:rotate(-90deg)}.ring .c{position:absolute;inset:0;display:grid;place-items:center;text-align:center}
+.ring .c b{font-size:22px;letter-spacing:-.02em;display:block;line-height:1}.ring .c span{font-size:10.5px;opacity:.8}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px;box-shadow:var(--sh)}
+.kpi{display:flex;gap:12px;align-items:center}.ico{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none}
+.ico svg{width:19px;height:19px}.ico.g{background:var(--okbg);color:var(--ok)}.ico.r{background:var(--badbg);color:var(--bad)}.ico.y{background:var(--warnbg);color:var(--warn)}.ico.b{background:color-mix(in srgb,var(--acc) 14%,transparent);color:var(--acc)}
+.kpi .v{font-size:22px;font-weight:700;letter-spacing:-.02em;line-height:1.1}.kpi .l{font-size:12px;color:var(--mut);font-weight:500}
+.tools{display:flex;gap:10px;align-items:center;margin:20px 0 12px;flex-wrap:wrap}
+.search{position:relative;flex:1;min-width:150px}.search svg{position:absolute;left:12px;top:50%;transform:translateY(-50%);width:16px;height:16px;color:var(--faint)}
+.search input{width:100%;padding:10px 12px 10px 36px;border-radius:12px;border:1px solid var(--line);background:var(--panel);outline:none}
+.search input:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 18%,transparent)}
+.seg{display:inline-flex;background:var(--idlebg);border-radius:12px;padding:3px;gap:2px;max-width:100%;overflow:auto}
+.seg button{border:0;background:none;padding:7px 12px;border-radius:9px;font-weight:600;font-size:13px;color:var(--mut);white-space:nowrap}
+.seg button.on{background:var(--panel);color:var(--fg);box-shadow:0 1px 3px rgba(16,24,40,.12)}
+.btn{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:9px 14px;font-weight:600;transition:transform .08s,box-shadow .15s}
+.btn svg{width:15px;height:15px}.btn:active{transform:scale(.97)}.btn:hover{box-shadow:var(--sh)}
+.btn.p{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;border-color:transparent}.btn.d{color:var(--bad)}.btn:disabled{opacity:.5;pointer-events:none}
+.svc{display:flex;align-items:center;gap:13px;padding:13px 14px;border:1px solid var(--line);background:var(--panel);border-radius:var(--r);margin-bottom:9px;cursor:pointer;box-shadow:var(--sh);transition:transform .12s,border-color .15s}
+.svc:hover{border-color:color-mix(in srgb,var(--acc) 55%,var(--line))}.svc:active{transform:scale(.995)}
+.av{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;font-weight:700;color:#fff;flex:none;font-size:15px}
+.svc .meta{flex:1;min-width:0}.svc .nm{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}.tag{font-size:11.5px;color:var(--mut);background:var(--panel2);border:1px solid var(--line);border-radius:7px;padding:1px 7px}
 .pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600;background:var(--idlebg);color:var(--idle);white-space:nowrap}
 .pill:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
-.pill.active{background:var(--okbg);color:var(--ok)}.pill.crashed,.pill.failed,.pill.error{background:var(--badbg);color:var(--bad)}.pill.paused,.pill.expired,.pill.missing{background:var(--warnbg);color:var(--warn)}
-.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:16px 0}.tab{background:none;border:0;border-bottom:2px solid transparent;color:var(--mut);padding:9px 12px;font:inherit;font-weight:600;cursor:pointer}.tab.on{color:var(--fg);border-color:var(--acc)}
-.kv{display:grid;grid-template-columns:130px 1fr;gap:8px 12px}.kv div:nth-child(odd){color:var(--mut)}
-pre{margin:0;background:var(--term);color:var(--termfg);border-radius:10px;padding:12px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:62vh;overflow:auto}
-svg{width:100%;height:110px;display:block}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.err{color:var(--bad)}
-.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:9px 16px;border-radius:9px;font-weight:600;z-index:9}
-</style></head><body><div class="top"><div class="logo"><i></i>Dashboard</div><div class="sp"></div><div class="mut" id="who"></div></div>
-<div class="wrap" id="app"><div class="mut">Loading…</div></div>
+.pill.active{background:var(--okbg);color:var(--ok)}.pill.active:before{box-shadow:0 0 0 0 currentColor;animation:pl 1.8s infinite}@keyframes pl{70%{box-shadow:0 0 0 6px transparent}100%{box-shadow:0 0 0 0 transparent}}
+.pill.crashed,.pill.failed,.pill.error{background:var(--badbg);color:var(--bad)}.pill.paused,.pill.expired,.pill.missing{background:var(--warnbg);color:var(--warn)}
+.chev{color:var(--faint);width:18px;height:18px;flex:none}
+.empty{text-align:center;padding:42px 16px;color:var(--mut)}.empty svg{width:64px;height:64px;color:var(--faint);margin-bottom:10px}.empty b{display:block;color:var(--fg);font-size:16px;margin-bottom:4px}
+.sk{border-radius:12px;background:linear-gradient(90deg,var(--idlebg) 25%,var(--panel2) 37%,var(--idlebg) 63%);background-size:400% 100%;animation:sk 1.3s infinite}@keyframes sk{0%{background-position:100% 50%}100%{background-position:0 50%}}
+.back{border:0;background:none;color:var(--acc);font-weight:600;padding:4px 0;display:inline-flex;align-items:center;gap:4px}.back svg{width:16px;height:16px}
+.dh{display:flex;gap:14px;align-items:center;margin:10px 0 14px}.dh .av{width:52px;height:52px;border-radius:15px;font-size:19px}
+.acts{display:flex;gap:8px;margin-left:auto;flex-wrap:wrap}
+.banner{display:flex;gap:10px;align-items:center;padding:11px 14px;border-radius:12px;margin-bottom:12px;font-weight:500}.banner.bad{background:var(--badbg);color:var(--bad)}.banner.warn{background:var(--warnbg);color:var(--warn)}
+.banner svg{width:18px;height:18px;flex:none}
+.mini{position:relative;width:46px;height:46px;flex:none}.mini svg{width:100%;height:100%;transform:rotate(-90deg)}.mini b{position:absolute;inset:0;display:grid;place-items:center;font-size:11.5px}
+.kv{display:grid;grid-template-columns:minmax(110px,150px) 1fr;gap:0}.kv>div{padding:11px 0;border-bottom:1px solid var(--line)}.kv>div:nth-last-child(-n+2){border-bottom:0}.kv>div:nth-child(odd){color:var(--mut)}
+.chart{position:relative}.chart svg{width:100%;height:150px;display:block;overflow:visible}.chart .st{display:flex;gap:18px;margin-top:8px;flex-wrap:wrap}.chart .st div{font-size:12px;color:var(--mut)}.chart .st b{display:block;font-size:16px;color:var(--fg)}
+.term{background:var(--term);border-radius:14px;overflow:hidden;border:1px solid var(--line)}
+.term .bar{display:flex;gap:6px;align-items:center;padding:9px 12px;background:#121826;border-bottom:1px solid #1d2638}.term .bar i{width:10px;height:10px;border-radius:50%;display:block}
+.term .bar span{margin-left:8px;color:#8a97ad;font-size:12px}
+.term pre{margin:0;padding:12px;color:var(--termfg);font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:60vh;overflow:auto}
+.term .e{color:#ff8a80}.term .w{color:#fbbf24}.term .o{color:#6ee7b7}.term .d{color:#7f8aa0}
+.toast{position:fixed;bottom:calc(18px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 18px;border-radius:12px;font-weight:600;z-index:99;box-shadow:0 10px 30px rgba(0,0,0,.25);animation:fd .2s}
+.err{color:var(--bad)}
+@media(max-width:520px){.hero{padding:18px}.hero .split>div:first-child{min-width:0}.ring{width:84px;height:84px}.ring .c b{font-size:18px}.hero .bal{gap:14px}.hero .bal div{min-width:0}.hero .num{font-size:22px;line-height:1.2}.acts{width:100%;margin-left:0}.acts .btn{flex:1;justify-content:center}.dh{flex-wrap:wrap}}
+</style></head><body>
+<div class="top"><div class="in"><div class="logo"><div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7l8-4 8 4-8 4-8-4z"/><path d="M4 12l8 4 8-4"/><path d="M4 17l8 4 8-4"/></svg></div>Dashboard</div><div class="sp"></div><div class="tier" id="who"></div></div></div>
+<div class="wrap" id="app"></div>
 <script>
-const tg=window.Telegram&&Telegram.WebApp;if(tg){tg.ready();tg.expand()}
+const tg=window.Telegram&&Telegram.WebApp;if(tg){try{tg.ready();tg.expand();tg.setHeaderColor&&tg.setHeaderColor('secondary_bg_color')}catch(e){}}
 if((tg&&tg.colorScheme==='dark')||(!tg&&matchMedia('(prefers-color-scheme: dark)').matches))document.body.classList.add('dark');
-const H={'X-Init-Data':tg?tg.initData:''};let cur=null,timer=null,filt='all',q='',tab='overview',DEPS=[];
+const H={'X-Init-Data':tg?tg.initData:''};let cur=null,timer=null,filt='all',q='',tab='overview',DEPS=[],ME={};
+const NS='http://www.w3.org/2000/svg';
+const IC={box:'<path d="M21 8l-9-5-9 5 9 5 9-5z"/><path d="M3 8v8l9 5 9-5V8"/>',ok:'<path d="M20 6L9 17l-5-5"/>',alert:'<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/>',stop:'<rect x="6" y="6" width="12" height="12" rx="2"/>',cpu:'<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4"/>',ram:'<rect x="2" y="7" width="20" height="10" rx="2"/><path d="M6 11v2M10 11v2M14 11v2M18 11v2"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',cal:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',search:'<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',redo:'<path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/>',back:'<path d="M15 18l-6-6 6-6"/>',next:'<path d="M9 6l6 6-6 6"/>',link:'<path d="M10 14a5 5 0 007 0l3-3a5 5 0 00-7-7l-1 1"/><path d="M14 10a5 5 0 00-7 0l-3 3a5 5 0 007 7l1-1"/>',copy:'<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 012-2h10"/>',play:'<path d="M6 4l14 8-14 8V4z"/>'};
+function svg(n,extra){const s=document.createElementNS(NS,'svg');s.setAttribute('viewBox','0 0 24 24');s.setAttribute('fill','none');s.setAttribute('stroke','currentColor');s.setAttribute('stroke-width','2');s.setAttribute('stroke-linecap','round');s.setAttribute('stroke-linejoin','round');s.setAttribute('aria-hidden','true');s.innerHTML=IC[n]||'';if(extra)s.setAttribute('class',extra);return s}
 async function api(p,m){const r=await fetch(p,{method:m||'GET',headers:H,cache:'no-store'});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
+function hap(k){try{tg&&tg.HapticFeedback&&tg.HapticFeedback.notificationOccurred(k||'success')}catch(e){}}
 function toast(m){const t=el('div','toast',m);document.body.append(t);setTimeout(()=>t.remove(),2600)}
 function ask(msg,go){if(tg&&tg.showConfirm)tg.showConfirm(msg,ok=>ok&&go());else if(confirm(msg))go()}
-function pill(s){return el('span','pill '+s,s==='active'?'Running':s==='missing'?'Files missing':s.charAt(0).toUpperCase()+s.slice(1))}
-function chart(vals,color,unit){const pts=vals.filter(x=>x!=null);const w=el('div','card');if(pts.length<2){w.append(el('div','mut','Not enough data yet'));return w}
-const mx=Math.max(...pts,1),last=pts[pts.length-1],avg=pts.reduce((a,b)=>a+b,0)/pts.length;
-const s=document.createElementNS('http://www.w3.org/2000/svg','svg');s.setAttribute('viewBox','0 0 200 60');s.setAttribute('preserveAspectRatio','none');
-let d='';vals.forEach((x,i)=>{if(x==null)return;d+=(d&&vals[i-1]!=null?'L':'M')+(i/(vals.length-1)*200).toFixed(1)+' '+(57-(x/mx)*52).toFixed(1)});
-const p=document.createElementNS('http://www.w3.org/2000/svg','path');p.setAttribute('d',d);p.setAttribute('fill','none');p.setAttribute('stroke',color);p.setAttribute('stroke-width','2');p.setAttribute('vector-effect','non-scaling-stroke');s.append(p);
-const r=el('div','row');r.style.justifyContent='space-between';r.append(el('span','mut','now '+last.toFixed(1)+unit),el('span','mut','avg '+avg.toFixed(1)+unit),el('span','mut','peak '+mx.toFixed(1)+unit));w.append(s,r);return w}
-async function home(){cur=null;clearTimeout(timer);const a=document.getElementById('app');
-try{const[m,l]=await Promise.all([api('/api/me'),api('/api/deployments')]);DEPS=l.deployments;document.getElementById('who').textContent=m.tier?m.tier:(m.premium?'Premium':'Free');
-a.replaceChildren();const hd=el('div','row');hd.style.justifyContent='space-between';const t=el('div');t.append(el('h1','','Services'),el('div','mut',DEPS.length+' deployment'+(DEPS.length===1?'':'s')));hd.append(t);
-const ra=el('button','b','↻ Restart all');ra.onclick=()=>ask('Restart all your running bots one by one?',async()=>{ra.disabled=true;try{const r=await api('/api/restart-all','POST');toast(r.started?'Restarting '+r.started+' bot(s)…':'Nothing to restart');setTimeout(home,8000)}catch(e){toast(e.message)}ra.disabled=false});hd.append(ra);a.append(hd);
-const cnt=k=>DEPS.filter(d=>k==='bad'?['crashed','failed','error','missing'].includes(d.status):d.status===k).length;
-const g=el('div','grid');g.style.marginTop='14px';[['Running',cnt('active')],['Failed',cnt('bad')],['Stopped',cnt('stopped')],['Coins',m.coins],['Stars',m.stars]].forEach(x=>{const c=el('div','card');c.append(el('div','mut',x[0]),el('div','big',x[1]));g.append(c)});a.append(g);
-const bar=el('div','bar');const si=el('input','s');si.placeholder='Search services…';si.value=q;si.oninput=()=>{q=si.value;list()};bar.append(si);
-[['all','All'],['active','Running'],['bad','Failed'],['stopped','Stopped']].forEach(f=>{const c=el('button','chip'+(filt===f[0]?' on':''),f[1]);c.onclick=()=>{filt=f[0];home()};bar.append(c)});a.append(bar);
-const box=el('div');box.id='list';a.append(box);list()}
-catch(e){a.replaceChildren(el('div','err','Could not load: '+e.message+'. Open this page from the bot.'))}}
+const BAD=['crashed','failed','error','missing'];
+function lab(s){return s==='active'?'Running':s==='missing'?'Files missing':s.charAt(0).toUpperCase()+s.slice(1)}
+function pill(s){return el('span','pill '+s,lab(s))}
+const GR=['#3b5bff,#7c3aed','#0ea5e9,#2563eb','#10b981,#0f766e','#f59e0b,#ea580c','#ec4899,#be185d','#8b5cf6,#6d28d9','#14b8a6,#0369a1'];
+function av(name,id,big){const a=el('div','av',(name||'?').replace(/[^A-Za-z0-9]/g,'').slice(0,2).toUpperCase()||'#');a.style.background='linear-gradient(135deg,'+GR[id%GR.length]+')';return a}
+function ago(s){if(!s)return '—';const t=Date.parse(s.replace(' ','T'));if(!t)return s.slice(0,16).replace('T',' ');const m=Math.max(0,(Date.now()-t)/60000);if(m<60)return Math.floor(m)+' min ago';if(m<1440)return Math.floor(m/60)+' h ago';return Math.floor(m/1440)+' d ago'}
+function daysLeft(e){if(!e)return null;const t=Date.parse(e.replace(' ','T'));return t?Math.ceil((t-Date.now())/864e5):null}
+function ring(pct,color,track,w){const s=document.createElementNS(NS,'svg');s.setAttribute('viewBox','0 0 36 36');const r=15.9,c=2*Math.PI*r;
+[[track,100],[color,Math.max(0,Math.min(100,pct))]].forEach((x,i)=>{const k=document.createElementNS(NS,'circle');k.setAttribute('cx',18);k.setAttribute('cy',18);k.setAttribute('r',r);k.setAttribute('fill','none');k.setAttribute('stroke',x[0]);k.setAttribute('stroke-width',w||3.4);k.setAttribute('stroke-linecap','round');k.setAttribute('stroke-dasharray',(c*x[1]/100)+' '+c);s.append(k)});return s}
+function kpi(icon,tone,val,label){const c=el('div','card kpi');const i=el('div','ico '+tone);i.append(svg(icon));const t=el('div');t.append(el('div','v',val),el('div','l',label));c.append(i,t);return c}
+function area(vals,color,unit,id){const w=el('div','card chart');const pts=vals.filter(x=>x!=null);if(pts.length<2){w.append(el('div','mut sm','Collecting data… check back in a few minutes.'));return w}
+const mx=Math.max(...pts,1)*1.12,last=pts[pts.length-1],avg=pts.reduce((a,b)=>a+b,0)/pts.length,pk=Math.max(...pts);
+const s=document.createElementNS(NS,'svg');s.setAttribute('viewBox','0 0 300 100');s.setAttribute('preserveAspectRatio','none');
+const gid='g'+id;s.innerHTML='<defs><linearGradient id="'+gid+'" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="'+color+'" stop-opacity=".35"/><stop offset="1" stop-color="'+color+'" stop-opacity="0"/></linearGradient></defs>';
+[0,25,50,75,100].forEach(y=>{const l=document.createElementNS(NS,'line');l.setAttribute('x1',0);l.setAttribute('x2',300);l.setAttribute('y1',y);l.setAttribute('y2',y);l.setAttribute('stroke','currentColor');l.setAttribute('stroke-opacity',y===100?.22:.08);l.setAttribute('vector-effect','non-scaling-stroke');s.append(l)});
+let d='',first=null,lastx=0;const n=vals.length;vals.forEach((x,i)=>{if(x==null)return;const X=(i/(n-1)*300).toFixed(1),Y=(98-(x/mx)*94).toFixed(1);d+=(d&&vals[i-1]!=null?'L':'M')+X+' '+Y;if(first==null)first=X;lastx=X});
+const f=document.createElementNS(NS,'path');f.setAttribute('d',d+' L'+lastx+' 100 L'+first+' 100 Z');f.setAttribute('fill','url(#'+gid+')');s.append(f);
+const p=document.createElementNS(NS,'path');p.setAttribute('d',d);p.setAttribute('fill','none');p.setAttribute('stroke',color);p.setAttribute('stroke-width','2.2');p.setAttribute('stroke-linejoin','round');p.setAttribute('vector-effect','non-scaling-stroke');s.append(p);
+w.append(s);const ax=el('div','row between sm mut');ax.style.marginTop='4px';ax.append(el('span','','24h ago'),el('span','','12h'),el('span','','now'));w.append(ax);
+const st=el('div','st');[['Now',last],['Average',avg],['Peak',pk]].forEach(x=>{const dv=el('div');dv.append(el('b','',x[1].toFixed(1)+unit),document.createTextNode(x[0]));st.append(dv)});w.append(st);return w}
+function skeleton(a){a.replaceChildren();const h=el('div','sk');h.style.height='170px';h.style.borderRadius='22px';a.append(h);const g=el('div','kpis');for(let i=0;i<4;i++){const k=el('div','sk');k.style.height='70px';g.append(k)}a.append(g);for(let i=0;i<3;i++){const k=el('div','sk');k.style.cssText='height:68px;margin-top:10px';a.append(k)}}
+function hero(m){const run=DEPS.filter(d=>d.status==='active').length,bad=DEPS.filter(d=>BAD.includes(d.status)).length,tot=DEPS.length;
+const pct=tot?Math.round(run/tot*100):0;const h=el('div','hero fade');const sp=el('div','split');const l=el('div');
+l.append(el('div','lab','Fleet health'),el('div','num',tot?(bad?bad+' need attention':'All systems operational'):'No services yet'));
+const bal=el('div','bal');[['Coins',m.coins],['Stars',m.stars],['Services',tot]].forEach(x=>{const d=el('div');d.append(el('div','lab',x[0]),el('div','',''));d.lastChild.style.cssText='font-size:20px;font-weight:700';d.lastChild.textContent=x[1];bal.append(d)});l.append(bal);
+const r=el('div','ring');const sv=ring(pct,'#fff','rgba(255,255,255,.25)',3.2);r.append(sv);const c=el('div','c');const ci=el('div');ci.append(el('b','',pct+'%'),el('span','','running'));c.append(ci);r.append(c);
+sp.append(l,r);h.append(sp);return h}
+async function home(){cur=null;clearTimeout(timer);const a=document.getElementById('app');if(!a.firstChild)skeleton(a);
+try{const[m,l]=await Promise.all([api('/api/me'),api('/api/deployments')]);ME=m;DEPS=l.deployments;document.getElementById('who').textContent=m.tier?m.tier:(m.premium?'Premium':'Free plan');
+a.replaceChildren();a.append(hero(m));
+const cnt=k=>DEPS.filter(d=>k==='bad'?BAD.includes(d.status):d.status===k).length;
+const g=el('div','kpis fade');g.append(kpi('ok','g',cnt('active'),'Running'),kpi('alert','r',cnt('bad'),'Need attention'),kpi('stop','y',cnt('stopped')+cnt('paused'),'Stopped / paused'),kpi('box','b',DEPS.length,'Total services'));a.append(g);
+const tl=el('div','tools');const sw=el('div','search');sw.append(svg('search'));const si=el('input');si.placeholder='Search services';si.setAttribute('aria-label','Search services');si.value=q;si.oninput=()=>{q=si.value;list()};sw.append(si);
+const seg=el('div','seg');[['all','All'],['active','Running'],['bad','Failed'],['stopped','Stopped']].forEach(f=>{const c=el('button',filt===f[0]?'on':'',f[1]);c.onclick=()=>{filt=f[0];seg.querySelectorAll('button').forEach(b=>b.classList.remove('on'));c.classList.add('on');list()};seg.append(c)});
+const ra=el('button','btn');ra.append(svg('redo'),document.createTextNode('Restart all'));ra.onclick=()=>ask('Restart all your running bots one by one?',async()=>{ra.disabled=true;try{const r=await api('/api/restart-all','POST');hap();toast(r.started?'Restarting '+r.started+' service(s)…':'Nothing to restart');setTimeout(home,8000)}catch(e){hap('error');toast(e.message)}ra.disabled=false});
+tl.append(sw,seg,ra);a.append(tl);const box=el('div');box.id='list';a.append(box);list();timer=setTimeout(()=>!cur&&home(),30000)}
+catch(e){a.replaceChildren();const c=el('div','card empty');c.append(svg('alert'),el('b','','Couldn’t load your dashboard'),el('div','',e.message+'. Open this page from the bot’s Dashboard button.'));a.append(c)}}
 function list(){const box=document.getElementById('list');if(!box)return;box.replaceChildren();
-const f=DEPS.filter(d=>(filt==='all'||(filt==='bad'?['crashed','failed','error','missing'].includes(d.status):d.status===filt))&&(!q||(d.name+' #'+d.id).toLowerCase().includes(q.toLowerCase())));
-if(!f.length)box.append(el('div','mut','No services match.'));
-f.forEach(d=>{const c=el('div','svc');const m=el('div','meta');m.append(el('div','nm',d.name),el('div','mut','#'+d.id+(d.shared?' · shared':'')+(d.expire?' · renews '+d.expire.slice(0,10):'')+(d.uptime!=null?' · '+d.uptime+'% up':'')+(d.ram!=null?' · '+d.ram.toFixed(0)+' MB':'')+(d.cpu!=null?' · '+d.cpu.toFixed(0)+'% CPU':'')));c.append(m,pill(d.status),el('span','mut','›'));c.onclick=()=>{tab='overview';detail(d.id)};box.append(c)})}
+const f=DEPS.filter(d=>(filt==='all'||(filt==='bad'?BAD.includes(d.status):filt==='stopped'?(d.status==='stopped'||d.status==='paused'):d.status===filt))&&(!q||(d.name+' #'+d.id).toLowerCase().includes(q.toLowerCase())));
+if(!f.length){const e=el('div','card empty');e.append(svg('box'),el('b','',DEPS.length?'No services match':'No services yet'),el('div','',DEPS.length?'Try a different search or filter.':'Deploy a bot or website from the bot to see it here.'));box.append(e);return}
+f.forEach((d,i)=>{const c=el('div','svc fade');c.style.animationDelay=Math.min(i,8)*25+'ms';c.tabIndex=0;c.setAttribute('role','button');const m=el('div','meta');const tg2=el('div','tags');
+tg2.append(el('span','tag','#'+d.id));if(d.shared)tg2.append(el('span','tag','Shared'));if(d.uptime!=null)tg2.append(el('span','tag',d.uptime+'% uptime'));if(d.ram!=null)tg2.append(el('span','tag',d.ram.toFixed(0)+' MB'));if(d.cpu!=null)tg2.append(el('span','tag',d.cpu.toFixed(0)+'% CPU'));
+const dl=daysLeft(d.expire);if(dl!=null)tg2.append(el('span','tag',dl>0?dl+' d left':'Expired'));
+m.append(el('div','nm',d.name),tg2);c.append(av(d.name,d.id),m,pill(d.status),svg('next','chev'));const go=()=>{tab='overview';detail(d.id)};c.onclick=go;c.onkeydown=e=>{if(e.key==='Enter')go()};box.append(c)})}
+function colorLog(txt){const pre=el('pre');const lines=(txt||'').split('\n').slice(-400);if(!txt){pre.textContent='No output yet.';return pre}
+lines.forEach(l=>{const s=el('span','',l+'\n');if(/error|exception|traceback|fatal|❌|failed/i.test(l))s.className='e';else if(/warn|⚠/i.test(l))s.className='w';else if(/✅|success|started|listening|ready|running/i.test(l))s.className='o';else if(/^\s*(at |File ")/.test(l))s.className='d';pre.append(s)});return pre}
 async function detail(id){cur=id;const a=document.getElementById('app');
-try{const d=await api('/api/deployment/'+id);if(cur!==id)return;a.replaceChildren();const b=el('button','b','‹ All services');b.onclick=home;a.append(b);
-const hd=el('div','row');hd.style.cssText='margin-top:14px;justify-content:space-between';const t=el('div');t.append(el('h1','',d.name),el('div','mut','#'+d.id+(d.shared?' · shared with you':'')));
-const r=el('div','row');r.append(pill(d.status));
-if(d.can_control){const rb=el('button','b p','↻ Restart'),sb=el('button','b d','■ Stop');
-const act=k=>ask((k==='restart'?'Restart':'Stop')+' this bot?',async()=>{rb.disabled=sb.disabled=true;try{await api('/api/deployment/'+id+'/'+k,'POST');toast(k==='restart'?'Restarting…':'Stopping…');setTimeout(()=>detail(id),k==='restart'?6000:2500)}catch(e){toast(e.message);rb.disabled=sb.disabled=false}});
-rb.onclick=()=>act('restart');sb.onclick=()=>act('stop');r.append(rb,sb)}hd.append(t,r);a.append(hd);
-const tb=el('div','tabs');[['overview','Overview'],['metrics','Metrics'],['logs','Logs']].forEach(x=>{const c=el('button','tab'+(tab===x[0]?' on':''),x[1]);c.onclick=()=>{tab=x[0];detail(id)};tb.append(c)});a.append(tb);
-if(tab==='overview'){const c=el('div','card kv');[['Status',d.status==='active'?'Running':d.status],['Plan',d.plan||'—'],['Source',d.source||'upload'],['Started',d.started?d.started.slice(0,16).replace('T',' '):'—'],['Expires',d.expire?d.expire.slice(0,10):'never'],['Uptime (7d)',d.uptime!=null?d.uptime+'%':'collecting…'],['CPU now',d.cpu!=null?d.cpu.toFixed(1)+'%':'—'],['RAM now',d.ram!=null?d.ram.toFixed(0)+' MB':'—']].forEach(x=>c.append(el('div','',x[0]),el('div','',x[1])));a.append(c)}
-if(tab==='metrics'){a.append(el('h2','','CPU · last 24h'),chart(d.usage.cpu,'#e08a1e','%'),el('h2','','Memory · last 24h'),chart(d.usage.ram,'#4353ff',' MB'))}
-if(tab==='logs'){const row=el('div','row');row.style.marginBottom='8px';const cp=el('button','b','Copy');cp.onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(d.logs||'').then(()=>toast('Copied'))};row.append(cp,el('span','mut','auto-refreshing · last '+(d.logs||'').length+' chars'));const pr=el('pre','',d.logs||'(no output yet)');a.append(row,pr);pr.scrollTop=pr.scrollHeight}
-clearTimeout(timer);timer=setTimeout(()=>cur===id&&detail(id),tab==='logs'?8000:20000)}
-catch(e){a.replaceChildren(el('div','err',e.message));const b=el('button','b','‹ Back');b.onclick=home;a.append(b)}}
+try{const d=await api('/api/deployment/'+id);if(cur!==id)return;a.replaceChildren();const b=el('button','back');b.append(svg('back'),document.createTextNode('All services'));b.onclick=home;a.append(b);
+const hd=el('div','dh fade');const t=el('div');t.style.minWidth='0';const h1=el('h1','',d.name);h1.style.wordBreak='break-all';const sub=el('div','row sm mut');sub.style.marginTop='4px';sub.append(pill(d.status),document.createTextNode('#'+d.id+(d.shared?' · shared with you':'')));t.append(h1,sub);hd.append(av(d.name,d.id),t);
+const ac=el('div','acts');if(d.url){const o=el('a','btn');o.href=d.url;o.target='_blank';o.rel='noopener';o.append(svg('link'),document.createTextNode('Open site'));o.onclick=e=>{if(tg&&tg.openLink){e.preventDefault();tg.openLink(d.url)}};ac.append(o)}
+if(d.can_control){const rb=el('button','btn p');rb.append(svg('redo'),document.createTextNode('Restart'));const sb=el('button','btn d');sb.append(svg('stop'),document.createTextNode('Stop'));
+const act=k=>ask((k==='restart'?'Restart':'Stop')+' this service?',async()=>{rb.disabled=sb.disabled=true;try{await api('/api/deployment/'+id+'/'+k,'POST');hap();toast(k==='restart'?'Restarting…':'Stopping…');setTimeout(()=>detail(id),k==='restart'?6000:2500)}catch(e){hap('error');toast(e.message);rb.disabled=sb.disabled=false}});
+rb.onclick=()=>act('restart');sb.onclick=()=>act('stop');ac.append(rb,sb)}hd.append(ac);a.append(hd);
+if(BAD.includes(d.status)){const bn=el('div','banner bad');bn.append(svg('alert'),document.createTextNode(d.status==='missing'?'The files for this service are missing. Re-upload it from the bot.':'This service is not running. Check the logs, then restart it.'));a.append(bn)}
+else if(d.status==='expired'){const bn=el('div','banner warn');bn.append(svg('alert'),document.createTextNode('This plan has expired. Renew it in the bot to bring the service back.'));a.append(bn)}
+const dl=daysLeft(d.expire);const g=el('div','kpis');g.append(kpi('cpu','b',d.cpu!=null?d.cpu.toFixed(1)+'%':'—','CPU now'),kpi('ram','b',d.ram!=null?d.ram.toFixed(0)+' MB':'—','Memory now'),kpi('clock','g',d.uptime!=null?d.uptime+'%':'—','Uptime (7 days)'),kpi('cal',dl!=null&&dl<=3?'y':'b',dl==null?'Never':(dl>0?dl+' d':'Expired'),'Plan expires'));a.append(g);
+const tb=el('div','seg');tb.style.margin='18px 0 12px';[['overview','Overview'],['metrics','Metrics'],['logs','Logs']].forEach(x=>{const c=el('button',tab===x[0]?'on':'',x[1]);c.onclick=()=>{tab=x[0];detail(id)};tb.append(c)});a.append(tb);
+const body=el('div','fade');
+if(tab==='overview'){const c=el('div','card kv');[['Status',lab(d.status)],['Plan',d.plan||'—'],['Source',d.source||'upload'],['Started',ago(d.started)],['Expires',d.expire?d.expire.slice(0,10):'Never'],['Website',d.url||'—']].forEach(x=>c.append(el('div','',x[0]),el('div','',x[1])));body.append(c)}
+if(tab==='metrics'){body.append(el('h2','','CPU · last 24 hours'),area(d.usage.cpu,'#f59e0b','%','c'+id),el('h2','','Memory · last 24 hours'),area(d.usage.ram,'#6b83ff',' MB','m'+id))}
+if(tab==='logs'){const tm=el('div','term');const bar=el('div','bar');['#ff5f57','#febc2e','#28c840'].forEach(c=>{const i=el('i');i.style.background=c;bar.append(i)});bar.append(el('span','','output.log · live'));const cp=el('button','btn');cp.style.cssText='margin-left:auto;padding:4px 10px;font-size:12px;background:transparent;color:#aab4c8;border-color:#2a3550';cp.append(svg('copy'),document.createTextNode('Copy'));cp.onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(d.logs||'').then(()=>toast('Copied'))};bar.append(cp);
+const pr=colorLog(d.logs);tm.append(bar,pr);body.append(tm);setTimeout(()=>{pr.scrollTop=pr.scrollHeight},0)}
+a.append(body);clearTimeout(timer);timer=setTimeout(()=>cur===id&&detail(id),tab==='logs'?8000:20000)}
+catch(e){a.replaceChildren();const c=el('div','card empty');c.append(svg('alert'),el('b','','Couldn’t load this service'),el('div','',e.message));const b=el('button','btn');b.textContent='Back';b.onclick=home;a.append(c,b)}}
 home();
 </script></body></html>"""
 
@@ -23919,6 +24151,13 @@ def main():
     print("=" * 70)
     print("✅ Bot running! Press Ctrl+C to stop")
     print("=" * 70)
+    try:
+        _iso = isolation_status()
+        print(f"🛡️ Isolation: {_iso}")
+        notify_admin("🟢 *Bot started*\n🛡️ Isolation: " + _iso +
+                     ("" if _uid_iso_ok() else "\n⚠️ Per-user Linux isolation is OFF on this host (using the runtime guard + scanner)."))
+    except Exception as _ie:
+        print(f"⚠️ isolation report: {_ie}")
     
     # A webhook (or another poller) on this token makes getUpdates fail with 409 and the bot looks dead.
     try:

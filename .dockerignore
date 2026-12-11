@@ -1,0 +1,5 @@
+bot_hosting_data
+*.pyc
+__pycache__
+*.bak
+hosting_bot.pre_*.py
