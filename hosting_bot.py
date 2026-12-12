@@ -12069,6 +12069,7 @@ def admin_dashboard_text():
         "*🛡 PLATFORM*\n"
         f"Maintenance `{'ON' if maintenance_on() else 'off'}`\n"
         f"Isolation `{isolation_status()}`\n"
+        f"Keep-alive `{keepalive_status()}`\n"
         f"Translation `{translation_status()}`"
     )
 
@@ -23690,6 +23691,74 @@ def _p2_text(message, user_step):
     return fn(message, user_step, uid, chat_id, text)
 
 
+HUNG_AFTER_S = 360          # .heartbeat (written every 30 s by the launcher) older than this → process is stuck
+
+
+def bot_proc_state(dep_id, pid):
+    """'alive' | 'dead' | 'zombie' | 'reused' | 'hung'.
+    A bare os.kill(pid, 0) says "alive" for zombies (a dead child nobody reaped — common when the platform
+    itself is PID 1 in a container), for a PID the OS has since given to a different program, and for a
+    process that is frozen but still exists. All three left customers' bots dead while the dashboard
+    showed them running, so every monitor now uses this instead."""
+    try:
+        pid = int(pid)
+        os.kill(pid, 0)
+    except PermissionError:
+        pass                                   # exists but belongs to another user → keep checking below
+    except (ProcessLookupError, ValueError, OverflowError):
+        return "dead"
+    except Exception:
+        return "alive"
+    if not _psutil:
+        return "alive"
+    try:
+        pr = _psutil.Process(pid)
+        if pr.status() == _psutil.STATUS_ZOMBIE:
+            try:
+                os.waitpid(pid, os.WNOHANG)    # reap it if it is our child, so the PID is freed
+            except Exception:
+                pass
+            return "zombie"
+    except _psutil.NoSuchProcess:
+        return "dead"
+    except Exception:
+        return "alive"
+    try:
+        d = _fp_dep(dep_id)
+        folder = str(Path(d["folder"]).resolve()) if d and d.get("folder") else ""
+    except Exception:
+        folder = ""
+    if folder:
+        try:                                   # PID reuse: the process must still belong to this deployment
+            where = [pr.cwd()]
+            try:
+                where += pr.cmdline()
+            except Exception:
+                pass
+            if not any(str(w).startswith(folder) or folder in str(w) for w in where):
+                kids = [c for c in pr.children(recursive=True)]
+                if not any(folder in str(getattr(c, "cwd", lambda: "")()) for c in kids if c):
+                    return "reused"
+        except Exception:
+            pass                               # can't inspect (permissions) → trust the PID
+        try:                                   # frozen: launcher heartbeat stopped
+            hb = Path(folder) / ".heartbeat"
+            if hb.exists():
+                m = hb.stat().st_mtime
+                if m >= pr.create_time() - 5 and time.time() - m > HUNG_AFTER_S:
+                    return "hung"
+        except Exception:
+            pass
+    return "alive"
+
+
+def _kill_stuck(pid):
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+    except Exception:
+        pass
+
+
 def process_health_monitor():
     """
     Runs every 120 s. Checks whether PIDs recorded as 'active' are still
@@ -23708,17 +23777,14 @@ def process_health_monitor():
             conn.close()
 
             for dep_id, uid, proc_pid in active:
-                alive = False
-                try:
-                    os.kill(proc_pid, 0)   # signal 0 — just checks existence
-                    alive = True
-                except (ProcessLookupError, PermissionError):
-                    alive = False
-                except Exception:
-                    alive = True  # unknown error → assume alive
-
-                if alive:
+                _st = bot_proc_state(dep_id, proc_pid)
+                if _st == "alive":
                     continue
+                if _st == "hung":
+                    print(f"🧊 Deployment {dep_id}: process {proc_pid} is frozen (no heartbeat) — killing it for restart")
+                    _kill_stuck(proc_pid)
+                elif _st in ("zombie", "reused"):
+                    print(f"⚠️ Deployment {dep_id}: PID {proc_pid} is {_st}, not the bot — restarting")
 
                 with deployment_lock:
                     active_deployments.pop(dep_id, None)
@@ -23812,24 +23878,40 @@ def _self_ping_urls():
     return urls, f"http://localhost:{port}/"
 
 
+_KEEPALIVE = {"ok_at": 0.0, "fail_streak": 0, "mode": "starting", "err": "", "local_fail": 0, "alerted": False}
+
+
+def keepalive_status():
+    k = _KEEPALIVE
+    if k["mode"] == "starting":
+        return "⏳ starting"
+    if k["mode"] == "no-url":
+        return "⚠️ no public URL (set RENDER_EXTERNAL_URL / PUBLIC_BASE_URL)"
+    if k["ok_at"] and k["fail_streak"] == 0:
+        return f"✅ public ping OK {int((time.time() - k['ok_at']) // 60)} min ago"
+    return f"🔴 failing ({k['fail_streak']} in a row): {k['err'][:60]}"
+
+
 def _self_ping_thread():
     """
     Keeps the service awake on hosts that sleep an idle service (Render free ≈ 15 min).
     The ping MUST go to the PUBLIC url: a localhost request never reaches the load balancer, so
-    the host still sees the service as idle. Pings every 4 min (a single failed ping no longer
-    leaves a >15 min gap), retries a failed public ping quickly, and logs loudly when no public
-    URL is known.
+    the host still sees the service as idle. Pings every 4 min, retries a failed public ping quickly,
+    restarts the health server if it stops answering, and tells the admin when pings keep failing.
     """
     sleep(20)
+    k = _KEEPALIVE
     warned = False
-    ok_n = fail_n = 0
+    ok_n = 0
     while True:
         urls, local = _self_ping_urls()
-        if not urls and not warned:
-            print("⚠️ Keep-alive: no public URL known (set RENDER_EXTERNAL_URL or PUBLIC_BASE_URL) — "
-                  "a localhost ping does NOT keep Render awake")
-            warned = True
         public_ok = False
+        if not urls:
+            k["mode"] = "no-url"
+            if not warned:
+                print("⚠️ Keep-alive: no public URL known (set RENDER_EXTERNAL_URL or PUBLIC_BASE_URL) — "
+                      "a localhost ping does NOT keep Render awake")
+                warned = True
         for url in urls:
             for attempt in range(3):
                 try:
@@ -23839,20 +23921,46 @@ def _self_ping_thread():
                     public_ok = True
                     break
                 except Exception as e:
+                    k["err"] = str(e)
                     print(f"⚠️ Keep-alive public ping failed ({url}) try {attempt+1}/3: {e}")
                     sleep(5)
             if public_ok:
                 break
-        try:                                   # local check is only a self-test of the health server
+        # local self-test: if our own health server stopped answering, bring it back
+        try:
             urllib.request.urlopen(local, timeout=10).read()
+            k["local_fail"] = 0
         except Exception as e:
-            print(f"⚠️ Health server not answering on localhost: {e}")
+            k["local_fail"] += 1
+            print(f"⚠️ Health server not answering on localhost ({k['local_fail']}): {e}")
+            if k["local_fail"] >= 2:
+                print("🔧 Restarting the health server")
+                try:
+                    start_health_server()
+                except Exception as re_:
+                    print(f"⚠️ health server restart failed: {re_}")
         if public_ok:
+            k.update(ok_at=time.time(), fail_streak=0, mode="public")
             ok_n += 1
+            if k["alerted"]:
+                k["alerted"] = False
+                try:
+                    notify_admin("🟢 Keep-alive recovered — the public ping works again.")
+                except Exception:
+                    pass
             if ok_n == 1 or ok_n % 15 == 0:
                 print(f"🏓 Keep-alive OK via public URL (#{ok_n})")
-        else:
-            fail_n += 1
+        elif urls:
+            k["fail_streak"] += 1
+            k["mode"] = "failing"
+            if k["fail_streak"] >= 4 and not k["alerted"]:
+                k["alerted"] = True
+                try:
+                    notify_admin("🔴 *Keep-alive is failing*\nThe bot can't reach its own public URL "
+                                 f"({k['fail_streak']} rounds in a row): `{k['err'][:120]}`\n"
+                                 "Render may put this service to sleep. Check RENDER_EXTERNAL_URL / PUBLIC_BASE_URL.")
+                except Exception:
+                    pass
         sleep(240)
 
 
@@ -23885,15 +23993,12 @@ def _hosted_bot_watchdog():
                     except Exception:
                         pass
 
-                # Check if PID is actually alive
-                alive = False
-                try:
-                    os.kill(pid, 0)
-                    alive = True
-                except (ProcessLookupError, OSError):
-                    alive = False
-                except Exception:
-                    alive = True   # unknown error — assume alive
+                # Check if PID is actually alive (zombie / reused PID / frozen all count as dead)
+                _st = bot_proc_state(dep_id, pid)
+                alive = _st == "alive"
+                if _st == "hung":
+                    print(f"🧊 Watchdog: dep#{dep_id} PID {pid} is frozen — killing it")
+                    _kill_stuck(pid)
 
                 if not alive:
                     # Queued (and de-duplicated against the health monitor) — never launched inline.
