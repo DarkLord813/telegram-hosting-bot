@@ -1665,6 +1665,33 @@ def async_backup(reason: str = "auto"):
     if GITHUB_ENABLED:
         threading.Thread(target=_coalesced_backup, args=(reason,), daemon=True, name="GitHubBackup").start()
 
+def backup_status_line():
+    if not FILES_REPO_ENABLED:
+        return "❌ OFF — set GITHUB_FILES_REPO_NAME (bot files are lost on redeploy)"
+    k = _BK_STATE
+    if k["ok_at"]:
+        return f"✅ last save {int((time.time() - k['ok_at']) // 60)} min ago · {k['saved']} saved"
+    return "⏳ nothing saved yet" + (f" · last error: {k['err']}" if k["err"] else "")
+
+
+def _periodic_bot_backup_thread():
+    """Running bots keep changing their data (SQLite, JSON, uploads). Every 15 min every live bot is queued for
+    a save — only changed files are uploaded — so even a SIGKILL / out-of-memory / crash of the whole host loses
+    at most 15 minutes of progress."""
+    sleep(420)
+    while True:
+        try:
+            if FILES_REPO_ENABLED:
+                ids = [r[0] for r in db_execute(
+                    "SELECT deployment_id FROM deployments WHERE status IN ('active','paused')", fetch='all') or []]
+                for i in ids:
+                    files_repo_async_save(i, "periodic")
+                _BK_STATE["rounds"] += 1
+        except Exception as e:
+            print(f"⚠️  Periodic bot backup error: {e}")
+        sleep(900)
+
+
 def _periodic_backup_thread():
     """Safety-net: flush a backup every 30 minutes regardless of other triggers."""
     sleep(300)   # wait 5 min before first periodic attempt
@@ -2169,6 +2196,9 @@ def _files_plan(deployment_id):
     return {"key": key, "changes": changes, "new_remote": new_remote, "skipped": snap["skipped"]}
 
 
+_BK_STATE = {"ok_at": 0.0, "saved": 0, "err": "", "rounds": 0}
+
+
 def files_repo_save_deployment(deployment_id, reason="auto") -> dict:
     """Push one deployment (changed files only) to the files repo. Never raises."""
     res = {"ok": False, "changed": 0, "skipped": [], "error": None}
@@ -2188,10 +2218,12 @@ def files_repo_save_deployment(deployment_id, reason="auto") -> dict:
                 return res
             _files_remote[plan["key"]] = plan["new_remote"]
             res.update(ok=True, changed=len(plan["changes"]), skipped=plan["skipped"])
+            _BK_STATE.update(ok_at=time.time(), saved=_BK_STATE["saved"] + 1)
             if plan["skipped"]:
                 print(f"⚠️  dep#{deployment_id}: {len(plan['skipped'])} file(s) over the size caps were not saved")
         except Exception as e:
             res["error"] = str(e)
+            _BK_STATE["err"] = str(e)[:80]
             print(f"⚠️  files_repo_save_deployment({deployment_id}): {e}")
     return res
 
@@ -2739,7 +2771,7 @@ def _graceful_shutdown_flush(signum=None, frame=None):
             done.set()
 
     threading.Thread(target=_work, daemon=True, name="ShutdownFlush").start()
-    done.wait(timeout=22)
+    done.wait(timeout=26)      # Render sends SIGKILL ~30 s after SIGTERM
     os._exit(0)
 
 
@@ -2845,6 +2877,8 @@ def _relaunch_worker():
         dep_id, reason, bypass_cap = _relaunch_q.get()
         result = "error"
         try:
+            if reason in ("crash", "watchdog"):
+                files_repo_async_save(dep_id, "crash")        # last good state before it is brought back
             _wait_for_memory_headroom()
             result = _auto_relaunch_deployment(dep_id, reason=reason, bypass_cap=bypass_cap)
             _relaunch_followup(dep_id, reason, result)
@@ -3730,7 +3764,9 @@ def stop_free_deployments_for_user(user_id):
               (user_id,))
     rows = c.fetchall()
     stopped = 0
+    _bk_ids = []
     for dep_id, proc_pid in rows:
+        _bk_ids.append(dep_id)
         if proc_pid:
             try:
                 kill_deployment_process(proc_pid)
@@ -3743,6 +3779,8 @@ def stop_free_deployments_for_user(user_id):
         stopped += 1
     conn.commit()
     conn.close()
+    for _b in _bk_ids:
+        files_repo_async_save(_b, "stopped")          # progress must survive the next restart
     return stopped
 
 
@@ -12070,6 +12108,7 @@ def admin_dashboard_text():
         f"Maintenance `{'ON' if maintenance_on() else 'off'}`\n"
         f"Isolation `{isolation_status()}`\n"
         f"Keep-alive `{keepalive_status()}`\n"
+        f"Bot backups `{backup_status_line()}`\n"
         f"Translation `{translation_status()}`"
     )
 
@@ -14650,6 +14689,7 @@ def deployment_expiry_monitor():
                     active_deployments.pop(dep_id, None)
 
                 print(f"⏰ Expired deployment {dep_id} (user {uid}) stopped")
+                files_repo_async_save(dep_id, "expired")      # keep the data safe while the plan is lapsed
 
                 # Notify user with relevant action buttons
                 try:
@@ -14888,6 +14928,7 @@ def _auto_relaunch_deployment(deployment_id, reason="crash", bypass_cap=False):
                   (crash_count + 1, now.isoformat(), deployment_id))
         conn.commit()
         conn.close()
+        files_repo_async_save(deployment_id, "crash-stop")
         print(f"❌ Auto-restart launch failed for deployment {deployment_id}")
         return "launch_failed"
 
@@ -24220,6 +24261,7 @@ def main():
     threading.Thread(target=deployment_expiry_monitor,  daemon=True, name="ExpiryMonitor").start()
     threading.Thread(target=process_health_monitor,     daemon=True, name="HealthMonitor").start()
     threading.Thread(target=_periodic_backup_thread,    daemon=True, name="PeriodicBackup").start()
+    threading.Thread(target=_periodic_bot_backup_thread, daemon=True, name="BotFilesBackup").start()
     threading.Thread(target=_self_ping_thread,          daemon=True, name="KeepAlive").start()
     threading.Thread(target=_hosted_bot_watchdog,       daemon=True, name="BotWatchdog").start()
     threading.Thread(target=quota_monitor,              daemon=True, name="QuotaMonitor").start()
