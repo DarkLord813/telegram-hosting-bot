@@ -12109,6 +12109,7 @@ def admin_dashboard_text():
         f"Isolation `{isolation_status()}`\n"
         f"Keep-alive `{keepalive_status()}`\n"
         f"Bot backups `{backup_status_line()}`\n"
+        f"Site addresses `{('*.' + SITES_DOMAIN) if SITES_DOMAIN else 'not set (SITES_DOMAIN)'}`\n"
         f"Translation `{translation_status()}`"
     )
 
@@ -17738,11 +17739,12 @@ def public_url_for(dep_id):
     return f"{base}/b/{dep_id}/" if base else None
 
 
-def p2_proxy(h, method, dep_id, rest):
+def p2_proxy(h, method, dep_id, rest, root=False):
     r = _q("SELECT public FROM dep_settings WHERE deployment_id = ?", (dep_id,), fetch='one')
     d = _fp_dep(dep_id)
-    _is_web = bool(d and web_mode_of(d))
-    _is_site = bool(d and str((d.get("env") or {}).get("SITE_MODE")) == "1") or _is_web
+    _web_app = bool(d and web_mode_of(d))
+    _is_web = _web_app and not root                        # on an own address the app lives at '/', nothing to rewrite
+    _is_site = bool(d and str((d.get("env") or {}).get("SITE_MODE")) == "1") or _web_app
     if not d or not (_is_site or (r and r[0])) or d["status"] != 'active' or get_ban_info(d["owner"]):
         _p2_send(h, 404, "Not found"); return
     if _is_site and d.get("expire"):                       # plan ended but the sweeper hasn't run yet
@@ -17769,7 +17771,11 @@ def p2_proxy(h, method, dep_id, rest):
         body = _p2_body(h) if method in ("POST", "PUT", "PATCH", "DELETE") else None
         hdrs = {k: v for k, v in h.headers.items() if k.lower() not in _P2_HOP}
         hdrs["X-Forwarded-For"] = h.client_address[0]
-        hdrs["X-Forwarded-Prefix"] = f"/b/{dep_id}"
+        if root:
+            hdrs["X-Forwarded-Host"] = (h.headers.get("Host") or "")
+            hdrs["X-Forwarded-Proto"] = "https"
+        else:
+            hdrs["X-Forwarded-Prefix"] = f"/b/{dep_id}"
         if _is_web:                                          # we rewrite HTML/CSS, so ask for it uncompressed
             for _k in [k for k in hdrs if k.lower() == "accept-encoding"]:
                 del hdrs[_k]
@@ -17787,7 +17793,9 @@ def p2_proxy(h, method, dep_id, rest):
                 kl = k.lower()
                 if kl in _P2_HOP or (kl == "content-length"):
                     continue
-                if kl == "set-cookie":                       # keep every bot's cookies inside its own /b/<id>/ path
+                if root:
+                    pass
+                elif kl == "set-cookie":                       # keep every bot's cookies inside its own /b/<id>/ path
                     v = re.sub(r';\s*Domain=[^;]*', '', v, flags=re.I)
                     v = (re.sub(r'Path=[^;]*', f'Path=/b/{dep_id}/', v, flags=re.I) if re.search(r'Path=', v, re.I)
                          else v + f'; Path=/b/{dep_id}/')
@@ -17813,6 +17821,14 @@ def p2_http(h, method):
     """Entry for HealthHandler. -> True if the request was handled here."""
     try:
         path = h.path.split('?')[0]
+        _host = (h.headers.get("Host") or "").split(":")[0].lower().strip(".")
+        if _host and _host not in dom_platform_hosts():
+            _dep = dom_lookup(_host)
+            if _dep:
+                p2_proxy(h, method, _dep, h.path, root=True)          # own address → served at the site root
+                return True
+            if SITES_DOMAIN and _host.endswith("." + SITES_DOMAIN):
+                _p2_send(h, 404, "No website is published at this address"); return True
         m = re.match(r'^/b/(\d+)(/.*)?$', path)
         if m:
             q = h.path.split('?', 1)[1] if '?' in h.path else ''
@@ -23421,7 +23437,7 @@ def site_link_block(dep_id):
     try:
         if not (site_is(dep_id) or web_is(dep_id)):
             return "", None
-        url = public_url_for(dep_id)
+        url = site_pretty_url(dep_id) or public_url_for(dep_id)
     except Exception:
         return "", None
     if url:
@@ -23485,13 +23501,14 @@ def _p2_r_site(callback, data, uid, chat_id, mid):
                          "`requirements.txt`, redeploy to install new packages.",
                          _fp_kb([_fp_btn("❌ Cancel", f"p2_site_{dep_id}")]))
             return True
-        url = public_url_for(dep_id)
+        url = site_pretty_url(dep_id) or public_url_for(dep_id)
         edit_message(chat_id, mid, f"*🌐 WEB APP — #{dep_id}* (`{web_mode_of(d)}`)\n\n"
                      + (f"URL: {url}\n\n" if url else "⚠️ The host has no public URL configured yet.\n\n")
                      + "Runs your server code. Links and `fetch('/…')` calls are adjusted to work under the site's "
                        "`/b/<id>/` address.",
                      _fp_kb([_fp_btn("📤 Update (zip)", f"p2_siteup_{dep_id}"), _fp_btn("📜 Logs", f"fp_logs_{dep_id}")],
-                            [_fp_btn("🔄 Restart", f"restart_deploy_{dep_id}")], [_fp_btn("🔙 Tools", f"fp_tools_{dep_id}")]))
+                            [_fp_btn("🔗 Address", f"p2_addr_{dep_id}"), _fp_btn("🔄 Restart", f"restart_deploy_{dep_id}")],
+                            [_fp_btn("🔙 Tools", f"fp_tools_{dep_id}")]))
         return True
     if not site_is(dep_id):
         edit_message(chat_id, mid, "🌐 This deployment is a bot, not a website.", back)
@@ -23502,17 +23519,378 @@ def _p2_r_site(callback, data, uid, chat_id, mid):
                      "the current files; a rollback point is saved first.",
                      _fp_kb([_fp_btn("❌ Cancel", f"p2_site_{dep_id}")]))
         return True
-    url = public_url_for(dep_id)
+    url = site_pretty_url(dep_id) or public_url_for(dep_id)
     edit_message(chat_id, mid, f"*🌐 WEBSITE — #{dep_id}*\n\n"
                  + (f"URL: {url}\n\n" if url else "⚠️ The host has no public URL configured, so the site can't be "
                     "opened from outside yet.\n\n")
                  + "Update by uploading a new zip. Pure static hosting: HTML, CSS, JS, images, fonts. "
                  "No PHP or server code.",
-                 _fp_kb([_fp_btn("📤 Update site (zip)", f"p2_siteup_{dep_id}")], [_fp_btn("🔙 Tools", f"fp_tools_{dep_id}")]))
+                 _fp_kb([_fp_btn("📤 Update site (zip)", f"p2_siteup_{dep_id}")],
+                        [_fp_btn("🔗 Address", f"p2_addr_{dep_id}")], [_fp_btn("🔙 Tools", f"fp_tools_{dep_id}")]))
     return True
 
 
 _P2_ROUTES.append(("p2_site", _p2_r_site))
+
+
+# ---------------------------------------------------------------- 🔗 Own address per website (subdomain + custom domain)
+# SITES_DOMAIN=sites.example.com  → every website/web app can have  https://<name>.sites.example.com/
+#   (admin: one wildcard DNS record *.sites.example.com → this service, and the wildcard added once in Render)
+# Users can also connect their OWN domain (CNAME/A record to this service, verified by DNS, added to Render via
+# its API when RENDER_API_KEY + RENDER_SERVICE_ID are set, otherwise the admin is told to add it).
+# Requests arriving on such a host are served at the ROOT of the site — no /b/<id>/ prefix, so absolute links,
+# cookies and redirects of web apps just work.
+SITES_DOMAIN = (os.environ.get("SITES_DOMAIN", "") or "").strip().lower().strip(".")
+# Users connecting their OWN domain is built but switched off until you set CUSTOM_DOMAINS=1.
+CUSTOM_DOMAINS_ENABLED = os.environ.get("CUSTOM_DOMAINS", "0") == "1"
+_P2_DDL.append("CREATE TABLE IF NOT EXISTS site_domains (host TEXT PRIMARY KEY, deployment_id INTEGER, kind TEXT, "
+               "verified INTEGER DEFAULT 0, created_at TEXT, last_check TEXT)")
+_DOM_RESERVED = {"www", "api", "app", "admin", "mail", "smtp", "ftp", "status", "static", "cdn", "dashboard", "login",
+                 "support", "help", "blog", "docs", "billing", "pay", "payments", "b", "root", "test", "dev", "staging",
+                 "hosting", "bot", "bots", "telegram", "webhook", "webhooks", "ns1", "ns2", "ssh", "git"}
+_DOM_CACHE = {"t": 0.0, "map": {}}
+_DOM_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])$")
+_DOM_HOST_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+def _dom_flush():
+    _DOM_CACHE["t"] = 0.0
+
+
+_DOM_PH = {"t": 0.0, "v": set()}
+
+
+def dom_platform_hosts():
+    if time.time() - _DOM_PH["t"] < 30 and _DOM_PH["v"]:
+        return _DOM_PH["v"]
+    hs = {"localhost", "127.0.0.1", "0.0.0.0", ""}
+    for u in (_public_base_url(), os.environ.get("RENDER_EXTERNAL_URL", "")):
+        if u:
+            hs.add(re.sub(r"^https?://", "", u).split("/")[0].split(":")[0].lower())
+    if os.environ.get("RENDER_EXTERNAL_HOSTNAME"):
+        hs.add(os.environ["RENDER_EXTERNAL_HOSTNAME"].lower())
+    if SITES_DOMAIN:
+        hs.add(SITES_DOMAIN)
+    _DOM_PH.update(t=time.time(), v=hs)
+    return hs
+
+
+def dom_target():
+    t = (os.environ.get("SITES_CNAME_TARGET") or os.environ.get("RENDER_EXTERNAL_HOSTNAME") or "").strip().lower()
+    if not t:
+        u = _public_base_url()
+        t = re.sub(r"^https?://", "", u).split("/")[0].split(":")[0].lower() if u else ""
+    return t
+
+
+def dom_lookup(host):
+    """host -> deployment id (slug rows, or verified custom domains). Cached for a few seconds."""
+    now = time.time()
+    if now - _DOM_CACHE["t"] > 10:
+        try:
+            rows = _q("SELECT host, deployment_id FROM site_domains WHERE kind='slug'" +
+                      (" OR verified=1" if CUSTOM_DOMAINS_ENABLED else ""), fetch='all') or []
+            _DOM_CACHE["map"] = {r[0]: int(r[1]) for r in rows}
+        except Exception:
+            pass
+        _DOM_CACHE["t"] = now
+    return _DOM_CACHE["map"].get((host or "").lower())
+
+
+def dom_valid_slug(s):
+    s = (s or "").strip().lower()
+    if not SITES_DOMAIN:
+        return False, "Site names aren't enabled on this host (admin: set `SITES_DOMAIN`)."
+    if not _DOM_SLUG_RE.match(s) or "--" in s:
+        return False, "Use 3–30 characters: letters, numbers and single hyphens (not at the start or end)."
+    if s in _DOM_RESERVED:
+        return False, "That name is reserved. Pick another."
+    return True, s
+
+
+def dom_slug_of(dep_id):
+    r = _q("SELECT host FROM site_domains WHERE deployment_id=? AND kind='slug'", (dep_id,), fetch='one')
+    return r[0] if r else None
+
+
+def dom_customs(dep_id):
+    if not CUSTOM_DOMAINS_ENABLED:
+        return []
+    return _q("SELECT host, verified FROM site_domains WHERE deployment_id=? AND kind='custom' ORDER BY created_at",
+              (dep_id,), fetch='all') or []
+
+
+def dom_set_slug(dep_id, slug):
+    ok, s = dom_valid_slug(slug)
+    if not ok:
+        return False, s
+    host = f"{s}.{SITES_DOMAIN}"
+    cur = _q("SELECT deployment_id FROM site_domains WHERE host=?", (host,), fetch='one')
+    if cur and int(cur[0]) != int(dep_id):
+        return False, "That name is already taken. Try another."
+    _q("DELETE FROM site_domains WHERE deployment_id=? AND kind='slug'", (dep_id,))
+    _q("INSERT OR REPLACE INTO site_domains (host, deployment_id, kind, verified, created_at) VALUES (?,?,?,?,?)",
+       (host, dep_id, "slug", 1, datetime.now().isoformat()))
+    _dom_flush()
+    return True, host
+
+
+def dom_default_slug(dep_id):
+    """Every website/web app gets an address automatically (name + short code) when SITES_DOMAIN is set."""
+    if not SITES_DOMAIN:
+        return None
+    cur = dom_slug_of(dep_id)
+    if cur:
+        return cur
+    d = _fp_dep(dep_id) or {}
+    base = re.sub(r"[^a-z0-9]+", "-", str(d.get("file") or "site").lower().rsplit(".", 1)[0]).strip("-")[:18] or "site"
+    for _ in range(12):
+        cand = f"{base}-{secrets.token_hex(2)}"
+        ok, h = dom_set_slug(dep_id, cand)
+        if ok:
+            return h
+    return None
+
+
+def dom_valid_domain(raw, dep_id):
+    d = (raw or "").strip().lower()
+    d = re.sub(r"^[a-z]+://", "", d).split("/")[0].split("?")[0].split(":")[0].strip(".")
+    if d.startswith("www.") and False:
+        d = d[4:]
+    if not _DOM_HOST_RE.match(d):
+        return False, "That doesn't look like a domain. Example: `www.mysite.com`", None
+    if re.match(r"^\d+\.\d+\.\d+\.\d+$", d):
+        return False, "Use a domain name, not an IP address.", None
+    plat = dom_platform_hosts()
+    if d in plat or d.endswith(".onrender.com") or (SITES_DOMAIN and d.endswith("." + SITES_DOMAIN)):
+        return False, "That address belongs to the platform. Use your own domain.", None
+    cur = _q("SELECT deployment_id, verified FROM site_domains WHERE host=?", (d,), fetch='one')
+    if cur and int(cur[0]) != int(dep_id) and cur[1]:
+        return False, "That domain is already connected to another site.", None
+    if len(dom_customs(dep_id)) >= 3 and not cur:
+        return False, "A site can have up to 3 custom domains. Remove one first.", None
+    return True, "", d
+
+
+def dom_dns_check(domain):
+    """-> (ok, detail). The domain must resolve to the same address(es) as this service."""
+    import socket
+    tgt = dom_target()
+    if not tgt:
+        return False, "The host has no public address configured (admin: set `PUBLIC_BASE_URL` or `SITES_CNAME_TARGET`)."
+    try:
+        mine = {a[4][0] for a in socket.getaddrinfo(tgt, 443, socket.AF_INET, socket.SOCK_STREAM)}
+    except Exception as e:
+        return False, f"Couldn't look up this service's own address ({e})."
+    try:
+        theirs = {a[4][0] for a in socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM)}
+    except Exception:
+        return False, "The domain doesn't resolve yet. DNS changes can take a few minutes up to a few hours."
+    if mine & theirs:
+        return True, "ok"
+    return False, "It resolves to " + ", ".join(sorted(theirs)) + ", not to this service yet."
+
+
+def _render_domain_api(method, domain):
+    key, sid = os.environ.get("RENDER_API_KEY"), os.environ.get("RENDER_SERVICE_ID")
+    if not key or not sid:
+        return None, "not configured"
+    try:
+        url = f"https://api.render.com/v1/services/{sid}/custom-domains"
+        data = None
+        if method == "POST":
+            data = json.dumps({"name": domain}).encode()
+        else:
+            url += "/" + domain
+        req = urllib.request.Request(url, data=data, method=method,
+                                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                              "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            r.read()
+        return True, "ok"
+    except urllib.error.HTTPError as e:
+        if method == "POST" and e.code in (409, 422):
+            return True, "already added"
+        if method == "DELETE" and e.code == 404:
+            return True, "already gone"
+        return False, f"Render said HTTP {e.code}"
+    except Exception as e:
+        return False, str(e)[:100]
+
+
+def dom_add_custom(dep_id, raw):
+    if not CUSTOM_DOMAINS_ENABLED:
+        return False, "Custom domains aren't available yet.", None
+    ok, msg, d = dom_valid_domain(raw, dep_id)
+    if not ok:
+        return False, msg, None
+    _q("INSERT OR REPLACE INTO site_domains (host, deployment_id, kind, verified, created_at) VALUES (?,?,?,?,?)",
+       (d, dep_id, "custom", 0, datetime.now().isoformat()))
+    _dom_flush()
+    return True, "", d
+
+
+def dom_verify(dep_id):
+    """Check every pending custom domain of a site. -> list of (host, state_text)."""
+    out = []
+    for host, ver in dom_customs(dep_id):
+        if ver:
+            out.append((host, "✅ connected"))
+            continue
+        ok, why = dom_dns_check(host)
+        _q("UPDATE site_domains SET last_check=? WHERE host=?", (datetime.now().isoformat(), host))
+        if not ok:
+            out.append((host, "⏳ " + why))
+            continue
+        _q("DELETE FROM site_domains WHERE host=? AND deployment_id<>?", (host, dep_id))   # an unverified claim by someone else loses
+        _q("UPDATE site_domains SET verified=1 WHERE host=?", (host,))
+        _dom_flush()
+        r_ok, r_msg = _render_domain_api("POST", host)
+        if r_ok:
+            out.append((host, "✅ connected (HTTPS certificate is issued automatically, it can take a few minutes)"))
+        else:
+            out.append((host, "✅ DNS is correct — waiting for the host to add it"))
+            try:
+                notify_admin(f"🔗 *Custom domain needs adding in Render*\nDomain: `{host}` · site #{dep_id}\n"
+                             f"Auto-add: {r_msg}. Add it under the service's *Custom Domains*.")
+            except Exception:
+                pass
+    return out
+
+
+def dom_remove_customs(dep_id):
+    for host, _v in dom_customs(dep_id):
+        _render_domain_api("DELETE", host)
+    _q("DELETE FROM site_domains WHERE deployment_id=? AND kind='custom'", (dep_id,))
+    _dom_flush()
+
+
+def site_pretty_url(dep_id):
+    """Best public address: a connected custom domain, else the site name address, else None."""
+    try:
+        for host, ver in dom_customs(dep_id):
+            if ver:
+                return f"https://{host}/"
+        s = dom_slug_of(dep_id) or dom_default_slug(dep_id)
+        return f"https://{s}/" if s else None
+    except Exception:
+        return None
+
+
+def _p2_r_addr(callback, data, uid, chat_id, mid):
+    m = re.match(r"p2_addr(slug|dom|chk|rm)?_(\d+)$", data)
+    if not m:
+        return False
+    act, dep_id = m.group(1), int(m.group(2))
+    d = _fp_own(uid, dep_id)
+    back = _fp_kb([_fp_btn("🔙 Back", f"p2_site_{dep_id}")])
+    if act in ("dom", "chk", "rm") and not CUSTOM_DOMAINS_ENABLED:
+        act = None                                   # feature switched off → just show the address screen
+    if not d or not (site_is(dep_id) or web_is(dep_id)):
+        edit_message(chat_id, mid, "❌ Not found", back)
+        return True
+    if act == "slug":
+        if not SITES_DOMAIN:
+            edit_message(chat_id, mid, "Site names aren't enabled on this host yet.", back)
+            return True
+        set_user_step(uid, 'fp_p2slug', edit_dep=dep_id)
+        edit_message(chat_id, mid, f"✏️ Send the name you want, e.g. `mygame` → `https://mygame.{SITES_DOMAIN}/`\n\n"
+                     "3–30 characters: letters, numbers, hyphens.", _fp_kb([_fp_btn("❌ Cancel", f"p2_addr_{dep_id}")]))
+        return True
+    if act == "dom":
+        row = _q("SELECT is_free FROM deployments WHERE deployment_id=?", (dep_id,), fetch='one')
+        if row and row[0] and os.environ.get("CUSTOM_DOMAIN_FREE") != "1" and not is_admin(uid):
+            edit_message(chat_id, mid, "🔒 Connecting your own domain is for paid plans. Your site still has its free "
+                         "address.", back)
+            return True
+        set_user_step(uid, 'fp_p2dom', edit_dep=dep_id)
+        edit_message(chat_id, mid, "🌐 Send your domain, e.g. `www.mysite.com` or `mysite.com`.\n\nYou must own it "
+                     "and be able to edit its DNS.", _fp_kb([_fp_btn("❌ Cancel", f"p2_addr_{dep_id}")]))
+        return True
+    if act == "rm":
+        dom_remove_customs(dep_id)
+        audit(uid, "domain_remove", dep_id)
+    if act == "chk":
+        res = dom_verify(dep_id)
+        audit(uid, "domain_verify", dep_id)
+    _p2_show_addr(chat_id, mid, uid, dep_id, d, res if act == "chk" else None)
+    return True
+
+
+def _p2_show_addr(chat_id, mid, uid, dep_id, d, checked=None):
+    slug = dom_slug_of(dep_id) or dom_default_slug(dep_id)
+    customs = dom_customs(dep_id)
+    tgt = dom_target()
+    lines = [f"*🔗 ADDRESS — #{dep_id}*", ""]
+    if slug:
+        lines.append(f"Site name: `https://{slug}/`")
+    pub = public_url_for(dep_id)
+    if pub:
+        lines.append(f"Platform link: {pub}")
+    if customs:
+        lines.append("")
+        lines.append("*Your domains*")
+        for h, v in customs:
+            lines.append(f"{'✅' if v else '⏳'} `{h}`" + ("" if v else " — not connected yet"))
+        if any(not v for _h, v in customs):
+            lines += ["", "*Set this at your domain provider:*",
+                      f"• `www`/subdomain → *CNAME* → `{tgt or '(host not configured)'}`",
+                      "• root domain (`mysite.com`) → *A* record → the same IP as above (or use CNAME/ALIAS if your provider supports it)",
+                      "Then tap *Check my domain*."]
+    if checked:
+        lines += ["", "*Result*"] + [f"{h}: {t}" for h, t in checked]
+    if not slug and not customs:
+        lines.append("Nothing set up yet." if SITES_DOMAIN else "Site names aren't enabled on this host yet.")
+    rows = []
+    if SITES_DOMAIN:
+        rows.append([_fp_btn("✏️ Change site name", f"p2_addrslug_{dep_id}")])
+    if CUSTOM_DOMAINS_ENABLED:
+        rows.append([_fp_btn("🌐 Connect my own domain", f"p2_addrdom_{dep_id}")])
+    if customs:
+        rows.append([_fp_btn("🔍 Check my domain", f"p2_addrchk_{dep_id}"), _fp_btn("🗑 Remove domains", f"p2_addrrm_{dep_id}")])
+    rows.append([_fp_btn("🔙 Back", f"p2_site_{dep_id}")])
+    edit_message(chat_id, mid, "\n".join(lines), _fp_kb(*rows))
+
+
+def _p2_text_slug(message, user_step, uid, chat_id, text):
+    dep_id = int(user_step.get("edit_dep") or 0)
+    d = _fp_own(uid, dep_id)
+    if not d:
+        return True
+    ok, res = dom_set_slug(dep_id, text)
+    if ok:
+        audit(uid, "site_name", dep_id, res)
+        send_message(chat_id, f"✅ Your site is now at `https://{res}/`", _fp_kb([_fp_btn("🔗 Address", f"p2_addr_{dep_id}")]))
+    else:
+        set_user_step(uid, 'fp_p2slug', edit_dep=dep_id)
+        send_message(chat_id, f"❌ {res}\n\nSend another name.", _fp_kb([_fp_btn("❌ Cancel", f"p2_addr_{dep_id}")]))
+    return True
+
+
+def _p2_text_dom(message, user_step, uid, chat_id, text):
+    dep_id = int(user_step.get("edit_dep") or 0)
+    d = _fp_own(uid, dep_id)
+    if not d:
+        return True
+    ok, msg, host = dom_add_custom(dep_id, text)
+    if not ok:
+        set_user_step(uid, 'fp_p2dom', edit_dep=dep_id)
+        send_message(chat_id, f"❌ {msg}\n\nSend your domain again.", _fp_kb([_fp_btn("❌ Cancel", f"p2_addr_{dep_id}")]))
+        return True
+    audit(uid, "domain_add", dep_id, host)
+    tgt = dom_target() or "(host not configured)"
+    send_message(chat_id,
+                 f"✅ Added `{host}`.\n\n*Now set this at your domain provider:*\n"
+                 f"• subdomain / `www` → *CNAME* → `{tgt}`\n"
+                 f"• root domain → *A* record → this service's IP (or CNAME/ALIAS if supported)\n\n"
+                 "DNS can take a few minutes to a few hours. Then tap *Check my domain*.",
+                 _fp_kb([_fp_btn("🔍 Check my domain", f"p2_addrchk_{dep_id}")], [_fp_btn("🔗 Address", f"p2_addr_{dep_id}")]))
+    return True
+
+
+_P2_TEXT['fp_p2slug'] = _p2_text_slug
+_P2_TEXT['fp_p2dom'] = _p2_text_dom
+_P2_ROUTES.append(("p2_addr", _p2_r_addr))
 
 
 
