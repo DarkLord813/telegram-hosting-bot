@@ -24283,18 +24283,30 @@ def start_health_server():
 
 
 def _self_ping_urls():
-    """Public URL(s) first (only traffic that comes in through the host's load balancer counts as
-    activity), localhost last."""
+    """Public URL(s) to ping, the host's own name FIRST (the one that is known to keep Render awake),
+    then any other configured address; localhost is only a self-test. Never raises."""
     port = int(os.environ.get("PORT", 8080))
     urls = []
-    for u in (os.environ.get("RENDER_EXTERNAL_URL"), os.environ.get("PUBLIC_BASE_URL"),
-              kv_get("public_url") if 'kv_get' in globals() else None):
-        if u and str(u).startswith("http") and str(u).rstrip("/") + "/" not in urls:
-            urls.append(str(u).rstrip("/") + "/")
-    h = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")
-    if h and f"https://{h}/" not in urls:
-        urls.append(f"https://{h}/")
-    return urls, f"http://localhost:{port}/"
+
+    def add(u):
+        u = str(u or "").strip()
+        if u.startswith("http"):
+            u = u.rstrip("/") + "/"
+            if u not in urls:
+                urls.append(u)
+    try:
+        h = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+        if h:
+            add(f"https://{h}/")
+        add(os.environ.get("RENDER_EXTERNAL_URL"))
+        add(os.environ.get("PUBLIC_BASE_URL"))
+        try:
+            add(kv_get("public_url"))
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"⚠️ keep-alive url list: {e}")
+    return urls[:3], f"http://localhost:{port}/"
 
 
 _KEEPALIVE = {"ok_at": 0.0, "fail_streak": 0, "mode": "starting", "err": "", "local_fail": 0, "alerted": False}
@@ -24312,6 +24324,20 @@ def keepalive_status():
 
 
 def _self_ping_thread():
+    """Runs the keep-alive loop forever; if it ever crashes it restarts itself (a dead keep-alive thread is
+    silent and lets the host sleep)."""
+    while True:
+        try:
+            _self_ping_loop()
+        except SystemExit:
+            raise
+        except Exception as e:
+            print(f"🚨 Keep-alive loop crashed ({e}) — restarting in 30 s")
+            traceback.print_exc()
+            sleep(30)
+
+
+def _self_ping_loop():
     """
     Keeps the service awake on hosts that sleep an idle service (Render free ≈ 15 min).
     The ping MUST go to the PUBLIC url: a localhost request never reaches the load balancer, so
@@ -24343,8 +24369,7 @@ def _self_ping_thread():
                     k["err"] = str(e)
                     print(f"⚠️ Keep-alive public ping failed ({url}) try {attempt+1}/3: {e}")
                     sleep(5)
-            if public_ok:
-                break
+            # every address is pinged each round (no early exit): if one is stale or points elsewhere, another still works
         # local self-test: if our own health server stopped answering, bring it back
         try:
             urllib.request.urlopen(local, timeout=10).read()
